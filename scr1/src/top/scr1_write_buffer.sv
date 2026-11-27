@@ -55,6 +55,7 @@ module scr1_write_buffer #(
     // Status / monitoring
     output logic                         buffer_full_o,
     output logic                         buffer_empty_o,
+    output logic                         buffer_idle_o,
     output logic [$clog2(BUFFER_DEPTH+1)-1:0] buffer_count_o,
     output logic                         write_error_o,
     output logic                         perf_enqueue_o,
@@ -139,6 +140,9 @@ module scr1_write_buffer #(
         dcache_is_read || (dcache_is_write && dcache_is_mmio);
 
     assign buffer_empty_o = (count_q == '0);
+    // A buffered entry remains occupied through the backing-memory response.
+    assign buffer_idle_o  = buffer_empty_o && (bus_state_q == BUS_IDLE)
+                         && !dcache_write_resp_pending_q;
     assign buffer_full_o  = (count_q == COUNT_WIDTH'(BUFFER_DEPTH));
     assign buffer_count_o = count_q;
     assign write_error_o  = write_error_q;

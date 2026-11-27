@@ -61,6 +61,10 @@ module scr1_core_top (
 `endif // SCR1_DBG_EN
 
     // Instruction Memory Interface
+    input   logic                                   dmem_idle_i,
+    output  logic                                   icache_invalidate_req_o,
+    input   logic                                   icache_invalidate_done_i,
+
     input   logic                                   imem2core_req_ack_i,        // IMEM request acknowledge
     output  logic                                   core2imem_req_o,            // IMEM request
     output  type_scr1_mem_cmd_e                     core2imem_cmd_o,            // IMEM command
@@ -292,6 +296,9 @@ scr1_pipe_top i_pipe_top (
 `endif // SCR1_CLKCTRL_EN
 
     // Instruction memory interface
+    .dmem_idle_i                   (dmem_idle_i                 ),
+    .icache_invalidate_req_o        (icache_invalidate_req_o     ),
+    .icache_invalidate_done_i       (icache_invalidate_done_i    ),
     .pipe2imem_req_o                (core2imem_req_o        ),
     .pipe2imem_cmd_o                (core2imem_cmd_o        ),
     .pipe2imem_addr_o               (core2imem_addr_o       ),

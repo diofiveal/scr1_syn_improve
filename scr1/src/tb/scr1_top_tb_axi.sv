@@ -93,6 +93,9 @@ logic                                   io_axi_imem_arready;
 logic [3:0]                             io_axi_imem_rid;
 logic [31:0]                            io_axi_imem_rdata;
 logic [1:0]                             io_axi_imem_rresp;
+logic [1:0]                             memory_imem_rresp;
+logic                                   fence_fetch_error;
+bit                                     fence_fetch_error_injected;
 logic                                   io_axi_imem_rlast;
 logic [3:0]                             io_axi_imem_ruser;
 logic                                   io_axi_imem_rvalid;
@@ -316,6 +319,27 @@ always #5   clk     = ~clk;         // 100 MHz
 always #500 rtc_clk = ~rtc_clk;     // 1 MHz
 `endif // VERILATOR
 
+// Inject SLVERR on the terminal beat of one fetch being discarded.
+assign fence_fetch_error = $test$plusargs("fence_fetch_error")
+                         & test_running & rst_n & ~fence_fetch_error_injected
+                         & i_top.i_core_top.i_pipe_top.fencei_hold
+                         & io_axi_imem_rvalid & io_axi_imem_rlast;
+assign io_axi_imem_rresp = fence_fetch_error ? 2'b10 : memory_imem_rresp;
+
+always @(posedge clk) begin
+    if (!rst_n) begin
+        fence_fetch_error_injected <= 1'b0;
+    end else if (fence_fetch_error && io_axi_imem_rready) begin
+        fence_fetch_error_injected <= 1'b1;
+        $display("FENCE.I: injected SLVERR on a discarded fetch");
+    end
+    if ($test$plusargs("fence_fetch_error") && test_running && rst_n
+        && (i_top.i_core_top.i_pipe_top.curr_pc == SCR1_SIM_EXIT_ADDR)
+        && !fence_fetch_error_injected) begin
+        $fatal(1, "FENCE.I: no outstanding fetch was available for error injection");
+    end
+end
+
 // Reset logic
 assign rst_n = &rst_cnt;
 
@@ -538,7 +562,7 @@ scr1_memory_tb_axi #(
     .rid            ( {io_axi_imem_rid,    io_axi_dmem_rid}       ),
     .rdata          ( {io_axi_imem_rdata,  io_axi_dmem_rdata}     ),
     .rlast          ( {io_axi_imem_rlast,  io_axi_dmem_rlast}     ),
-    .rresp          ( {io_axi_imem_rresp,  io_axi_dmem_rresp}     )
+    .rresp          ( {memory_imem_rresp,  io_axi_dmem_rresp}     )
 );
 
 endmodule : scr1_top_tb_axi

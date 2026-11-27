@@ -157,6 +157,7 @@ always_comb begin
     idu2exu_cmd_o.jump_req    = 1'b0;
     idu2exu_cmd_o.branch_req  = 1'b0;
     idu2exu_cmd_o.mret_req    = 1'b0;
+    idu2exu_cmd_o.fence_req   = 1'b0;
     idu2exu_cmd_o.fencei_req  = 1'b0;
     idu2exu_cmd_o.wfi_req     = 1'b0;
     idu2exu_cmd_o.rs1_addr    = '0;
@@ -380,19 +381,10 @@ always_comb begin
 
                     SCR1_OPCODE_MISC_MEM    : begin
                         case (funct3)
-                            3'b000  : begin
-                                if (~|{instr[31:28], instr[19:15], instr[11:7]}) begin
-                                    // FENCE = NOP
-                                end
-                                else rvi_illegal = 1'b1;
-                            end
-                            3'b001  : begin
-                                if (~|{instr[31:15], instr[11:7]}) begin
-                                    // FENCE.I
-                                    idu2exu_cmd_o.fencei_req    = 1'b1;
-                                end
-                                else rvi_illegal = 1'b1;
-                            end
+                            // Implement all FENCE encodings, including FENCE.TSO,
+                            // as a full data-memory barrier.
+                            3'b000  : idu2exu_cmd_o.fence_req  = 1'b1;
+                            3'b001  : idu2exu_cmd_o.fencei_req = 1'b1;
                             default : rvi_illegal = 1'b1;
                         endcase // funct3
                     end // SCR1_OPCODE_MISC_MEM

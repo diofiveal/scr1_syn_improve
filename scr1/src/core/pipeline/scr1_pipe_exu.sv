@@ -194,6 +194,12 @@ module scr1_pipe_exu (
 `endif // SCR1_BPU_EN
     output  logic [`SCR1_XLEN-1:0]              exu2pipe_pc_curr_o,         // Current PC
     output  logic [`SCR1_XLEN-1:0]              exu2csr_pc_next_o,          // Next PC
+    input   logic                               dmem_idle_i,
+    input   logic                               ifu2exu_imem_idle_i,
+    output  logic                               exu2ifu_fencei_hold_o,
+    output  logic                               icache_invalidate_req_o,
+    input   logic                               icache_invalidate_done_i,
+
     output  logic                               exu2ifu_pc_new_req_o,       // New PC request
     output  logic [`SCR1_XLEN-1:0]              exu2ifu_pc_new_o            // New PC data
 );
@@ -331,6 +337,9 @@ type_scr1_exc_code_e                lsu_exc_code;
 // EXU status signals
 //------------------------------------------------------------------------------
 logic                               exu_rdy;
+logic                               fence_req;
+logic                               fencei_active_ff;
+logic                               fencei_retire;
 
 // MPRF signals
 //------------------------------------------------------------------------------
@@ -467,6 +476,7 @@ always_ff @(posedge clk) begin
         exu_queue.early_branch_taken <= idu2exu_cmd_i.early_branch_taken;
 `endif // SCR1_EARLY_BRANCH
         exu_queue.mret_req       <= idu2exu_cmd_i.mret_req;
+        exu_queue.fence_req      <= idu2exu_cmd_i.fence_req;
         exu_queue.fencei_req     <= idu2exu_cmd_i.fencei_req;
         exu_queue.wfi_req        <= idu2exu_cmd_i.wfi_req;
         exu_queue.exc_req        <= idu2exu_cmd_i.exc_req;
@@ -950,7 +960,7 @@ always_comb begin
         dbg_run_start_npbuf : exu2ifu_pc_new_o = hdu2exu_dbg_new_pc_i;
 `endif // SCR1_DBG_EN
         wfi_run_start_ff    : exu2ifu_pc_new_o = pc_curr_ff;
-        exu_queue.fencei_req: exu2ifu_pc_new_o = inc_pc;
+        fencei_retire       : exu2ifu_pc_new_o = inc_pc;
 `ifdef SCR1_BPU_EN
 `ifndef SCR1_EARLY_BRANCH
         // BPU-only mode: recover to the actual target or fall-through.
@@ -970,7 +980,7 @@ assign exu2ifu_pc_new_req_o = init_pc                                        // 
                             | exu2csr_take_irq_o
                             | exu2csr_take_exc_o
                             | (exu2csr_mret_instr_o & ~csr2exu_mstatus_mie_up_i)
-                            | (exu_queue_vd & exu_queue.fencei_req)
+                            | fencei_retire
                             | (wfi_run_start_ff
 `ifdef SCR1_CLKCTRL_EN
                             & clk_pipe_en
@@ -1101,7 +1111,7 @@ assign exu2ifu_bpu_ras_is_return_o =
      & (exu_queue.rd_addr == 5'd0);
 
 assign exu2ifu_bpu_flush_o =
-       bpu_commit_pulse & exu_queue.fencei_req;
+       fencei_retire;
 
 `endif // SCR1_BPU_EN
 
@@ -1426,6 +1436,41 @@ scr1_pipe_lsu i_lsu(
 // EXU status logic
 //------------------------------------------------------------------------------
 
+// Memory barriers hold the current instruction until older accesses drain.
+assign fence_req = exu_queue_vd
+                 & (exu_queue.fence_req | exu_queue.fencei_req)
+                 & ~exu_exc_req
+                 & ~init_pc
+`ifdef SCR1_DBG_EN
+                 & ~hdu2exu_no_commit_i
+`endif // SCR1_DBG_EN
+                 ;
+
+// Register the fetch hold so FENCE.I can enter the IFU queue when IDU
+// and EXU see it directly from the IMEM response.
+always_ff @(posedge clk, negedge rst_n) begin
+    if (~rst_n) begin
+        fencei_active_ff <= 1'b0;
+    end else if (exu2ifu_pc_new_req_o
+`ifdef SCR1_DBG_EN
+                 | hdu2exu_dbg_run2halt_i
+`endif // SCR1_DBG_EN
+                ) begin
+        fencei_active_ff <= 1'b0;
+    end else if (fence_req & exu_queue.fencei_req
+`ifdef SCR1_MEM_STAGE_EN
+                 & ~exu_order_block
+`endif // SCR1_MEM_STAGE_EN
+                ) begin
+        fencei_active_ff <= 1'b1;
+    end
+end
+
+assign exu2ifu_fencei_hold_o = fencei_active_ff;
+assign icache_invalidate_req_o = fencei_active_ff & fence_req & exu_queue.fencei_req
+                               & ifu2exu_imem_idle_i & dmem_idle_i;
+assign fencei_retire = icache_invalidate_req_o & icache_invalidate_done_i;
+
 // EXU ready flag
 always_comb begin
     case (1'b1)
@@ -1434,6 +1479,7 @@ always_comb begin
         ialu_vd                 : exu_rdy = ialu_rdy;
 `endif // SCR1_RVM_EXT
         csr2exu_mstatus_mie_up_i: exu_rdy = 1'b0;
+        fence_req               : exu_rdy = exu_queue.fencei_req ? fencei_retire : dmem_idle_i;
         default                 : exu_rdy = 1'b1;
     endcase
 end

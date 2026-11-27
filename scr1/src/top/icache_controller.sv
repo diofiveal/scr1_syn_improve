@@ -30,6 +30,12 @@ module icache_controller #(
     output logic [ICACHE_DATA_WIDTH-1:0]                  router_rdata_o,
     output type_scr1_mem_resp_e                           router_resp_o,
 
+    // Full cache invalidation
+    input  logic                                          invalidate_req_i,
+    output logic                                          invalidate_done_o,
+    output logic                                          icache_idle_o,
+    output logic                                          invalidate_all_o,
+
     // Backing-memory interface
     output logic                                          memory_req_o,
     output type_scr1_mem_cmd_e                            memory_cmd_o,
@@ -121,6 +127,22 @@ module icache_controller #(
 
     state_icache_e state_q;
     state_icache_e state_d;
+    logic          invalidate_seen_q;
+
+    // In IDLE the last fill or swap has already committed to the cache.
+    // Let an existing router request drain before clearing the valid bits.
+    assign icache_idle_o    = (state_q == IDLE) && !router_req_i;
+    assign invalidate_all_o = invalidate_req_i && icache_idle_o && !invalidate_seen_q;
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            invalidate_seen_q <= 1'b0;
+            invalidate_done_o <= 1'b0;
+        end else begin
+            invalidate_seen_q <= invalidate_req_i && (invalidate_seen_q || invalidate_all_o);
+            invalidate_done_o <= invalidate_all_o;
+        end
+    end
 
     logic [ICACHE_ADDR_WIDTH-1:0]              req_addr_q;
     logic [ICACHE_TAG_BITS-1:0]                req_tag_q;

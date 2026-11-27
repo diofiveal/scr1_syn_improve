@@ -24,6 +24,10 @@ module scr1_icache_tb;
     logic clk;
     logic rst_n;
 
+    logic invalidate_req;
+    logic invalidate_done;
+    logic icache_idle;
+
     // IMEM router side
     logic                         router_req_ack_o;
     logic                         router_req_i;
@@ -43,10 +47,14 @@ module scr1_icache_tb;
     scr1_icache #(
         .ICACHE_SIZE_BYTES (ICACHE_SIZE_BYTES),
         .ICACHE_LINE_BYTES (ICACHE_LINE_BYTES),
-        .ICACHE_WAYS       (ICACHE_WAYS)
+        .ICACHE_WAYS       (ICACHE_WAYS),
+        .ICACHE_AXI_BURST_ENABLE (1'b0)
     ) i_icache (
         .clk              (clk),
         .rst_n            (rst_n),
+        .invalidate_req_i (invalidate_req),
+        .invalidate_done_o(invalidate_done),
+        .icache_idle_o    (icache_idle),
 
         .router_req_ack_o (router_req_ack_o),
         .router_req_i     (router_req_i),
@@ -59,6 +67,9 @@ module scr1_icache_tb;
         .memory_req_o     (memory_req_o),
         .memory_cmd_o     (memory_cmd_o),
         .memory_addr_o    (memory_addr_o),
+        .memory_burst_len_o(),
+        .memory_rvalid_i  (1'b0),
+        .memory_rlast_i   (1'b0),
         .memory_rdata_i   (memory_rdata_i),
         .memory_resp_i    (memory_resp_i)
     );
@@ -222,12 +233,18 @@ module scr1_icache_tb;
     end
 
     // -------------------------------------------------------------------------
+    initial begin
+        #100000;
+        $fatal(1, "I-cache test timed out");
+    end
+
     // Driver and check tasks
     // -------------------------------------------------------------------------
 
     task automatic reset_dut();
         begin
             router_req_i      = 1'b0;
+            invalidate_req    = 1'b0;
             router_cmd_i      = SCR1_MEM_CMD_RD;
             router_addr_i     = '0;
             force_error_en    = 1'b0;
@@ -265,7 +282,6 @@ module scr1_icache_tb;
             timeout = 0;
             while (!accepted) begin
                 @(posedge clk);
-                #1;
                 timeout++;
 
                 if (router_req_i && router_req_ack_o) begin
@@ -296,7 +312,6 @@ module scr1_icache_tb;
             timeout = 0;
             while (!done) begin
                 @(posedge clk);
-                #1;
                 timeout++;
 
                 if (router_resp_o != SCR1_MEM_RESP_NOTRDY) begin
@@ -496,7 +511,11 @@ module scr1_icache_tb;
         $display("\n=== Test 2: same index, different tag ===");
         check_read(AW'(32'h0000_2008), 4, SCR1_MEM_RESP_RDY_OK, "conflict miss");
         check_read(AW'(32'h0000_200C), 0, SCR1_MEM_RESP_RDY_OK, "hit after replacement");
+`ifdef SCR1_ICACHE_VICTIM_EN
+        check_read(AW'(32'h0000_1008), 0, SCR1_MEM_RESP_RDY_OK, "old tag was in victim cache");
+`else
         check_read(AW'(32'h0000_1008), 4, SCR1_MEM_RESP_RDY_OK, "old tag was evicted");
+`endif
 
         $display("\n=== Test 3: memory request backpressure ===");
         mem_ack_delay_cfg = 3;
@@ -530,6 +549,31 @@ module scr1_icache_tb;
 
         $display("\n=== Test 7: write command is rejected locally ===");
         check_write_rejected(AW'(32'h0000_7000), "reject write command");
+
+        $display("\n=== Test 8: invalidate during an outstanding refill ===");
+        check_read(AW'(32'h0000_7200), 4, SCR1_MEM_RESP_RDY_OK, "warm line");
+        check_read(AW'(32'h0000_8200), 4, SCR1_MEM_RESP_RDY_OK, "move warm line out of L1");
+        mem_ack_delay_cfg = 3;
+        fork
+            check_read(AW'(32'h0000_7344), 4, SCR1_MEM_RESP_RDY_OK, "outstanding fill drains");
+            begin
+                wait (memory_req_o);
+                @(negedge clk);
+                invalidate_req = 1'b1;
+                while (!invalidate_done) @(posedge clk);
+                if (!icache_idle) $fatal(1, "Invalidation completed during refill");
+                repeat (3) begin
+                    @(posedge clk);
+                    if (invalidate_done) $fatal(1, "Repeated invalidation acknowledgement");
+                end
+                @(negedge clk);
+                invalidate_req = 1'b0;
+            end
+        join
+        mem_ack_delay_cfg = 0;
+        check_read(AW'(32'h0000_7200), 4, SCR1_MEM_RESP_RDY_OK, "old victim line misses");
+        check_read(AW'(32'h0000_7344), 4, SCR1_MEM_RESP_RDY_OK, "in-flight line misses");
+        check_read(AW'(32'h0000_7348), 0, SCR1_MEM_RESP_RDY_OK, "new fill hits");
 
         $display("\n============================================================");
         $display(" ALL ICACHE TESTS PASSED");

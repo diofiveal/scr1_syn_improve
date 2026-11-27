@@ -30,6 +30,10 @@ module scr1_pipe_top (
     input   logic                                       clk,                        // Pipe clock
 
     // Instruction Memory Interface
+    input   logic                                       dmem_idle_i,
+    output  logic                                       icache_invalidate_req_o,
+    input   logic                                       icache_invalidate_done_i,
+
     output  logic                                       pipe2imem_req_o,            // IMEM request
     output  type_scr1_mem_cmd_e                         pipe2imem_cmd_o,            // IMEM command
     output  logic [`SCR1_IMEM_AWIDTH-1:0]               pipe2imem_addr_o,           // IMEM address
@@ -112,6 +116,8 @@ logic [`SCR1_XLEN-1:0]                      next_pc;                // Is writte
 logic                                       new_pc_req;             // New PC request (jumps, branches, traps etc)
 logic [`SCR1_XLEN-1:0]                      new_pc;                 // New PC
 
+logic                                       ifu_imem_idle;
+logic                                       fencei_hold;
 logic                                       stop_fetch;             // Stop IFU
 logic                                       exu_exc_req;            // Exception request
 logic                                       brkpt;                  // Breakpoint (sw) on current instruction
@@ -375,6 +381,8 @@ scr1_pipe_ifu i_pipe_ifu (
     .clk                      (clk                ),
 
     // Instruction memory interface
+    .exu2ifu_fencei_hold_i    (fencei_hold         ),
+    .ifu2exu_imem_idle_o      (ifu_imem_idle      ),
     .imem2ifu_req_ack_i       (imem2pipe_req_ack_i),
     .ifu2imem_req_o           (pipe2imem_req_o    ),
     .ifu2imem_cmd_o           (pipe2imem_cmd_o    ),
@@ -478,6 +486,11 @@ scr1_pipe_idu i_pipe_idu (
 // Execution unit
 //-------------------------------------------------------------------------------
 scr1_pipe_exu i_pipe_exu (
+    .dmem_idle_i                (dmem_idle_i               ),
+    .ifu2exu_imem_idle_i         (ifu_imem_idle             ),
+    .exu2ifu_fencei_hold_o       (fencei_hold                ),
+    .icache_invalidate_req_o     (icache_invalidate_req_o    ),
+    .icache_invalidate_done_i    (icache_invalidate_done_i   ),
     .rst_n                          (pipe_rst_n              ),
     .clk                            (clk                     ),
 `ifdef SCR1_CLKCTRL_EN

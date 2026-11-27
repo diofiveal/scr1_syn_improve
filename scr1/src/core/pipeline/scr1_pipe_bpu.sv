@@ -243,6 +243,8 @@ assign ch1_target = ch1_pc_i + ch1_imm;
 
 // RAS peek
 logic [`SCR1_XLEN-1:0]              ras_top;
+logic [RAS_DEPTH-1:0][`SCR1_XLEN-1:0]   ras_stack;
+logic [RAS_CNT_WIDTH-1:0]               ras_cnt;
 logic                               ras_vld;
 assign ras_vld  = (ras_cnt != '0);
 assign ras_top  = ras_stack[ras_cnt[RAS_PTR_WIDTH-1:0] - 1'b1];
@@ -361,8 +363,6 @@ assign ftb_target_o = ftb_target[ftb_pred_idx];
 // cnt-based occupancy is robust to depth wrapping (v18 bug fix: tos==0
 // was misread as "empty" after 4 pushes without pops).
 
-logic [RAS_DEPTH-1:0][`SCR1_XLEN-1:0]   ras_stack;
-logic [RAS_CNT_WIDTH-1:0]               ras_cnt;
 
 always_ff @(posedge clk, negedge rst_n) begin
     if (~rst_n) begin

@@ -170,6 +170,7 @@ typedef struct packed {
     logic                               jump_req;
     logic                               branch_req;
     logic                               mret_req;
+    logic                               fence_req;
     logic                               fencei_req;
     logic                               wfi_req;
     logic [SCR1_GPR_FIELD_WIDTH-1:0]    rs1_addr;       // also used as zimm for CSRRxI instructions

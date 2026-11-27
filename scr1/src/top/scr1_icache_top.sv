@@ -14,6 +14,10 @@ module scr1_icache #(
     input  logic                         clk,
     input  logic                         rst_n,
 
+    input  logic                         invalidate_req_i,
+    output logic                         invalidate_done_o,
+    output logic                         icache_idle_o,
+
     // IMEM router interface
     output logic                         router_req_ack_o,
     input  logic                         router_req_i,
@@ -78,6 +82,7 @@ module scr1_icache #(
     logic [ICACHE_DATA_WIDTH-1:0]             cache_lookup_data;
     logic                                     cache_lookup_valid;
 
+    logic                                     invalidate_all;
     logic                                     cache_line_invalidate;
     logic [ICACHE_INDEX_BITS-1:0]             cache_line_invalidate_index;
 
@@ -140,6 +145,7 @@ module scr1_icache #(
         .lookup_data_o               (cache_lookup_data),
         .lookup_valid_o              (cache_lookup_valid),
 
+        .invalidate_all_i           (invalidate_all),
         .line_invalidate_i           (cache_line_invalidate),
         .line_invalidate_index_i     (cache_line_invalidate_index),
 
@@ -183,6 +189,7 @@ module scr1_icache #(
         .victim_write_index_i        (victim_write_index),
         .victim_write_line_i         (victim_write_line),
 
+        .invalidate_all_i           (invalidate_all),
         .victim_invalidate_en_i      (victim_invalidate_en),
         .victim_invalidate_entry_i   (victim_invalidate_entry)
     );
@@ -205,6 +212,10 @@ module scr1_icache #(
         .ICACHE_AXI_BURST_ENABLE  (ICACHE_AXI_BURST_ENABLE),
         .ICACHE_MAX_READ_BURST_BEATS (ICACHE_MAX_READ_BURST_BEATS)
     ) i_icache_controller (
+        .invalidate_req_i           (invalidate_req_i),
+        .invalidate_done_o          (invalidate_done_o),
+        .icache_idle_o              (icache_idle_o),
+        .invalidate_all_o           (invalidate_all),
         .clk                         (clk),
         .rst_n                       (rst_n),
 

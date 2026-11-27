@@ -102,6 +102,12 @@ logic                                               core_rst_n_local;
 logic                                               tapc_trst_n;
 `endif // SCR1_DBG_EN
 
+// Memory barrier interface
+logic                                               dcache_idle;
+logic                                               dmem_idle;
+logic                                               icache_invalidate_req;
+logic                                               icache_invalidate_done;
+
 // Instruction memory interface from core to router
 logic                                               core_imem_req_ack;
 logic                                               core_imem_req;
@@ -246,7 +252,14 @@ scr1_reset_and2_cell i_tapc_rstn_and2_cell (
 //-------------------------------------------------------------------------------
 // SCR1 core instance
 //-------------------------------------------------------------------------------
+// LSU/MEM completes older timer and TCM accesses before the barrier.
+// The cache path additionally waits for posted writes to complete.
+assign dmem_idle = dcache_idle;
+
 scr1_core_top i_core_top (
+    .dmem_idle_i                 (dmem_idle            ),
+    .icache_invalidate_req_o     (icache_invalidate_req ),
+    .icache_invalidate_done_i    (icache_invalidate_done),
     // Common
     .pwrup_rst_n                (pwrup_rst_n_sync ),
     .rst_n                      (rst_n_sync       ),
@@ -411,6 +424,9 @@ scr1_icache #(
     .ICACHE_AXI_BURST_ENABLE     (1'b0),
     .ICACHE_MAX_READ_BURST_BEATS (8)
 ) i_icache (
+    .invalidate_req_i    (icache_invalidate_req),
+    .invalidate_done_o   (icache_invalidate_done),
+    .icache_idle_o       (),
     .clk                 (clk),
     .rst_n               (core_rst_n_local),
 
@@ -437,6 +453,7 @@ scr1_icache #(
 );
 `else // SCR1_IMEM_ROUTER_EN
 
+assign icache_invalidate_done = icache_invalidate_req;
 assign ahb_imem_req         = core_imem_req;
 assign ahb_imem_cmd         = core_imem_cmd;
 assign ahb_imem_addr        = core_imem_addr;
@@ -528,6 +545,7 @@ scr1_dcache #(
     .DCACHE_AXI_BURST_ENABLE   (1'b0),
     .DCACHE_MAX_READ_BURST_BEATS (8)
 ) i_dcache (
+    .dcache_idle_o       (dcache_idle),
     .clk                (clk),
     .rst_n              (core_rst_n_local),
 

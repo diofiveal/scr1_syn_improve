@@ -17,6 +17,7 @@ module icache #(
     output logic [ICACHE_DATA_WIDTH-1:0]              lookup_data_o,
     output logic                                      lookup_valid_o,
 
+    input  logic                                      invalidate_all_i,
     input  logic                                      line_invalidate_i,
     input  logic [ICACHE_INDEX_BITS-1:0]              line_invalidate_index_i,
 
@@ -84,6 +85,9 @@ module icache #(
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            valid_array    <= '0;
+            lookup_valid_o <= 1'b0;
+        end else if (invalidate_all_i) begin
             valid_array    <= '0;
             lookup_valid_o <= 1'b0;
         end else begin

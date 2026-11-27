@@ -1,4 +1,5 @@
-top/scr1_icache.sv
-top/icache_fsm.sv
-top/icache_datapath.sv
+top/icache.sv
+top/victim_icache.sv
+top/icache_controller.sv
+top/scr1_icache_top.sv
 tb/scr1_icache_tb.sv

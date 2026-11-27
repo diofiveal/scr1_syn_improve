@@ -26,6 +26,7 @@ module scr1_dcache #(
     output logic                         router_req_ack_o,
     output logic [`SCR1_DMEM_DWIDTH-1:0] router_rdata_o,
     output type_scr1_mem_resp_e          router_resp_o,
+    output logic                         dcache_idle_o,
 
     // AHB / AXI bridge interface
     output logic                         memory_req_o,
@@ -82,6 +83,9 @@ module scr1_dcache #(
     // DCACHE_WAYS is intentionally kept in the public interface for
     // compatibility with the previous top. This refactor preserves the current
     // direct-mapped implementation; associativity is not changed here.
+
+    logic                                     controller_idle;
+    logic                                     wb_idle;
 
     // Controller <-> cache lookup
     logic                                     cache_lookup_en;
@@ -211,6 +215,7 @@ module scr1_dcache #(
 `endif
         .DCACHE_MAX_READ_BURST_BEATS (DCACHE_MAX_READ_BURST_BEATS)
     ) i_dcache_controller (
+        .controller_idle_o           (controller_idle),
         .clk                         (clk),
         .rst_n                       (rst_n),
 
@@ -322,10 +327,13 @@ module scr1_dcache #(
         .victim_write_index_i        (victim_write_index),
         .victim_write_line_i         (victim_write_line),
 
+        .invalidate_all_i           (1'b0),
         .victim_invalidate_en_i      (victim_invalidate_en),
         .victim_invalidate_entry_i   (victim_invalidate_entry)
     );
 `endif // SCR1_DCACHE_VICTIM_EN
+
+    assign dcache_idle_o = controller_idle && wb_idle;
 
     // Ordered 4-entry write buffer. Cacheable stores are accepted into the
     // FIFO; reads/refills and MMIO accesses drain older stores and pass through.
@@ -363,6 +371,7 @@ module scr1_dcache #(
 
         .buffer_full_o     (wb_full),
         .buffer_empty_o    (wb_empty),
+        .buffer_idle_o     (wb_idle),
         .buffer_count_o    (wb_count),
         .write_error_o     (wb_write_error),
         .perf_enqueue_o    (wb_perf_enqueue),

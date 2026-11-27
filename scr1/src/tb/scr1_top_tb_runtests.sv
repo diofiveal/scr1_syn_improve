@@ -7,6 +7,16 @@
 // Run tests
 //-------------------------------------------------------------------------------
 
+// For the directed fence test, observe the timer at its acceptance point.
+always @(posedge clk) begin
+    if ($test$plusargs("fence_order") && rst_n && test_running
+        && i_top.timer_dmem_req && i_top.timer_dmem_req_ack
+        && (i_top.timer_dmem_cmd == SCR1_MEM_CMD_WR)
+        && (i_top.timer_dmem_addr == 32'h00490010) && !i_top.dmem_idle) begin
+        $fatal(1, "FENCE: timer accepted a write before the earlier RAM writes completed");
+    end
+end
+
 initial begin
     $value$plusargs("imem_pattern=%h", imem_req_ack_stall);
     $value$plusargs("dmem_pattern=%h", dmem_req_ack_stall);

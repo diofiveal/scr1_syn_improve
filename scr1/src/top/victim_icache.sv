@@ -44,6 +44,8 @@ module victim_cache #(
     input  logic [CACHE_INDEX_BITS-1:0]                   victim_write_index_i,
     input  logic [CACHE_LINE_WORDS*CACHE_DATA_WIDTH-1:0]  victim_write_line_i,
 
+    input  logic                                          invalidate_all_i,
+
     // Entry invalidation, used by promotion and NWA store coherence.
     input  logic                                          victim_invalidate_en_i,
     input  logic [VICTIM_ENTRY_BITS-1:0]                  victim_invalidate_entry_i
@@ -95,6 +97,8 @@ module victim_cache #(
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            valid_array <= '0;
+        end else if (invalidate_all_i) begin
             valid_array <= '0;
         end else begin
             // Invalidate before a later LOAD can observe a stale NWA store.

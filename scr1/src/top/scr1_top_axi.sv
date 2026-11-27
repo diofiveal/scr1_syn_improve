@@ -176,6 +176,12 @@ logic                                               axi_rst_n;
 logic                                               tapc_trst_n;
 `endif // SCR1_DBG_EN
 
+// Memory barrier interface
+logic                                               dcache_idle;
+logic                                               dmem_idle;
+logic                                               icache_invalidate_req;
+logic                                               icache_invalidate_done;
+
 // Instruction memory interface from core to router
 logic                                               core_imem_req_ack;
 logic                                               core_imem_req;
@@ -417,7 +423,14 @@ assign axi_rst_n = rst_n_sync;
 //-------------------------------------------------------------------------------
 // SCR1 core instance
 //-------------------------------------------------------------------------------
+// LSU/MEM completes older timer and TCM accesses before the barrier.
+// The cache path additionally waits for posted writes to complete.
+assign dmem_idle = dcache_idle;
+
 scr1_core_top i_core_top (
+    .dmem_idle_i                 (dmem_idle            ),
+    .icache_invalidate_req_o     (icache_invalidate_req ),
+    .icache_invalidate_done_i    (icache_invalidate_done),
     // Common
     .pwrup_rst_n                (pwrup_rst_n_sync ),
     .rst_n                      (rst_n_sync       ),
@@ -650,6 +663,9 @@ scr1_icache #(
     .ICACHE_AXI_BURST_ENABLE      (SCR1_ICACHE_AXI_BURST_ENABLE),
     .ICACHE_MAX_READ_BURST_BEATS  (SCR1_AXI_MAX_READ_BURST_BEATS)
 ) i_icache (
+    .invalidate_req_i    (icache_invalidate_req),
+    .invalidate_done_o   (icache_invalidate_done),
+    .icache_idle_o       (),
     .clk                 (clk),
     .rst_n               (core_rst_n_local),
 
@@ -685,6 +701,7 @@ scr1_icache #(
 
 `else // SCR1_IMEM_ROUTER_EN
 
+assign icache_invalidate_done = icache_invalidate_req;
 assign axi_imem_req         = core_imem_req;
 assign axi_imem_cmd         = core_imem_cmd;
 assign axi_imem_addr        = core_imem_addr;
@@ -786,6 +803,7 @@ scr1_dcache #(
 `endif
     .DCACHE_MAX_READ_BURST_BEATS (SCR1_AXI_MAX_READ_BURST_BEATS)
 ) i_dcache (
+    .dcache_idle_o       (dcache_idle),
     .clk                (clk),
     .rst_n              (core_rst_n_local),
 

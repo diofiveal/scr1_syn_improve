@@ -96,7 +96,7 @@ endif
 SIM_BUILD_OPTS ?=
 
 # Use this parameter to set the list of tests to run
-# TARGETS = <riscv_isa, riscv_compliance, riscv_arch, coremark, dhrystone21, hello, isr_sample>
+# TARGETS = <riscv_isa, riscv_compliance, riscv_arch, coremark, dhrystone21, hello, isr_sample, fence>
 export TARGETS :=
 
 
@@ -226,6 +226,9 @@ riscv_arch: | $(bld_dir)
 
 hello: | $(bld_dir)
 	-$(MAKE) -C $(tst_dir)/hello EXT_CFLAGS="$(EXT_CFLAGS)" ARCH=$(ARCH)
+
+fence: | $(bld_dir)
+	$(MAKE) -C $(tst_dir)/fence ARCH=$(ARCH)
 
 clean_hex: | $(bld_dir)
 	$(RM) $(bld_dir)/*.hex

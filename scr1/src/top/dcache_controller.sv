@@ -34,6 +34,7 @@ module dcache_controller #(
     output logic                                      router_req_ack_o,
     output logic [DCACHE_DATA_WIDTH-1:0]              router_rdata_o,
     output type_scr1_mem_resp_e                       router_resp_o,
+    output logic                                      controller_idle_o,
 
     // Write-buffer interface. Cacheable STORE requests are enqueued here; the
     // buffer returns a local response while draining the store asynchronously.
@@ -138,6 +139,8 @@ module dcache_controller #(
 
     state_dcache_e state_q;
     state_dcache_e state_d;
+
+    assign controller_idle_o = (state_q == IDLE);
 
     // Complete transaction context belongs to the controller. The cache module
     // only stores cache lines, tags and valid bits.

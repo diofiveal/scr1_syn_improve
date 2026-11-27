@@ -138,8 +138,6 @@ assign mem2exu_rd_w_req_o = mem_rd_w_req_ff;
 assign mem2exu_pc_o       = mem_pc_ff;
 assign mem2exu_addr_o     = mem_addr_ff;
 
-assign mem2exu_pc_o       = mem_pc_ff;
-assign mem2exu_addr_o     = mem_addr_ff;
 //----------------------------------------------------------------------
 // Load/Store Unit Connection
 //----------------------------------------------------------------------

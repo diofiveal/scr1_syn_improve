@@ -193,40 +193,68 @@ assign ext_irq = ext_irq_reg;
 `endif // SCR1_IPIC_EN
 assign soft_irq = soft_irq_reg;
 
+int unsigned last_read_delay = 0;
+int unsigned write_resp_delay = 0;
+
+initial begin
+    void'($value$plusargs("axi_last_read_delay=%d", last_read_delay));
+    void'($value$plusargs("axi_write_resp_delay=%d", write_resp_delay));
+end
+
 generate for(gi=0; gi<N_IF; ++gi) begin : rw_if
 
-//-------------------------------------------------------------------------------
-// Read operation
-//-------------------------------------------------------------------------------
+logic [W_ADR-1:0] read_addr_q;
+logic [W_ADR-1:0] next_read_addr;
+logic [2:0]       read_size_q;
+logic [7:0]       read_beats_left_q;
+int unsigned      last_read_wait_q;
+int unsigned      write_resp_wait_q;
+
+// One outstanding INCR burst per port. Preserve R until the handshake.
+assign arready[gi] = (last_read_wait_q == 0)
+                   & (~rvalid[gi] | (rready[gi] & rlast[gi]));
+assign next_read_addr = read_addr_q + (W_ADR'(1) << read_size_q);
+
 always @(posedge clk, negedge rst_n) begin
-    if(~rst_n) begin
-        arready[gi] <= 1'b1;
-        rvalid[gi]  <= 1'b0;
-        rresp[gi]   <= 2'd3;
-        rdata[gi]   <= 'x;
-        rlast[gi]   <= 1'b0;
-        rid[gi]     <= '0;
-    end else begin
-
-        // Read data: acked
-        if( rvalid[gi] & rready[gi] ) begin
-            arready[gi] <= 1'b1;
-            rvalid[gi]  <= 1'b0;
-        end else if( rvalid[gi] & !rready[gi] ) begin
-            arready[gi] <= 1'b0;
-        end
-
-        // Read data: valid
-        if( arvalid[gi] & arready[gi] & ~(rvalid[gi] & !rready[gi]) ) begin
-
+    if (~rst_n) begin
+        rvalid[gi]         <= 1'b0;
+        rresp[gi]          <= 2'd3;
+        rdata[gi]          <= 'x;
+        rlast[gi]          <= 1'b0;
+        rid[gi]            <= '0;
+        read_addr_q        <= '0;
+        read_size_q        <= '0;
+        read_beats_left_q  <= '0;
+        last_read_wait_q   <= 0;
+    end else if (arvalid[gi] & arready[gi]) begin
+        read_addr_q       <= araddr[gi];
+        read_size_q       <= arsize[gi];
+        read_beats_left_q <= arlen[gi];
+        rvalid[gi]        <= 1'b1;
+        rresp[gi]         <= '0;
+        rlast[gi]         <= (arlen[gi] == '0);
+        rid[gi]           <= arid[gi];
+        rdata[gi]         <= mem_read(araddr[gi], 2**arsize[gi], W_DATA/8);
+    end else if (last_read_wait_q != 0) begin
+        last_read_wait_q <= last_read_wait_q - 1;
+        if (last_read_wait_q == 1) begin
             rvalid[gi] <= 1'b1;
-            rresp[gi]  <= '0;
             rlast[gi]  <= 1'b1;
-            rid[gi]    <= arid[gi];
-
-            rdata[gi]  <= mem_read( araddr[gi],
-                                    2**arsize[gi],
-                                    W_DATA/8 );
+            rdata[gi]  <= mem_read(read_addr_q, 2**read_size_q, W_DATA/8);
+        end
+    end else if (rvalid[gi] & rready[gi]) begin
+        if (rlast[gi]) begin
+            rvalid[gi] <= 1'b0;
+        end else begin
+            read_addr_q       <= next_read_addr;
+            read_beats_left_q <= read_beats_left_q - 1'b1;
+            if ((read_beats_left_q == 8'd1) && (last_read_delay != 0)) begin
+                last_read_wait_q <= last_read_delay;
+                rvalid[gi]       <= 1'b0;
+            end else begin
+                rlast[gi] <= (read_beats_left_q == 8'd1);
+                rdata[gi] <= mem_read(next_read_addr, 2**read_size_q, W_DATA/8);
+            end
         end
     end
 end
@@ -236,6 +264,7 @@ end
 //-------------------------------------------------------------------------------
 always @(posedge clk, negedge rst_n) begin
     if (~rst_n) begin
+        write_resp_wait_q <= 0;
         bvalid[gi]      <= '0;
         bresp[gi]       <= 2'd3;
         awready[gi]     <= 1'b1;
@@ -261,9 +290,16 @@ always @(posedge clk, negedge rst_n) begin
             wready[gi]  <= 1'b0;
         end
 
+        if (write_resp_wait_q != 0) begin
+            write_resp_wait_q <= write_resp_wait_q - 1;
+            if (write_resp_wait_q == 1) begin
+                bvalid[gi] <= 1'b1;
+            end
+        end
+
         // Write data: get address
         if( awvalid[gi] & awready[gi] & ~(bvalid[gi] & !bready[gi]) ) begin
-            bid <= awid[gi];
+            bid[gi] <= awid[gi];
             if( ~wvalid[gi] ) begin
                 awaddr_hold[gi] <= awaddr[gi];
                 awsize_hold[gi] <= awsize[gi];
@@ -273,8 +309,14 @@ always @(posedge clk, negedge rst_n) begin
 
         // Write data: get data
         if( wvalid[gi] & wready[gi] & wlast[gi] ) begin
-            bvalid[gi] <= 1'b1;
-            bresp[gi]  <= '0;
+            bresp[gi] <= '0;
+            if (write_resp_delay == 0) begin
+                bvalid[gi] <= 1'b1;
+            end else begin
+                write_resp_wait_q <= write_resp_delay;
+                awready[gi]       <= 1'b0;
+                wready[gi]        <= 1'b0;
+            end
 
             mem_write( awready[gi] ? awaddr[gi] : awaddr_hold[gi],
                        wdata[gi],
@@ -375,9 +417,9 @@ SVA_TBMEM_X_ARCHANNEL :
 SVA_TBMEM_ARLEN :
     assert property (
         @(negedge clk) disable iff (~rst_n)
-        arvalid[gi] |-> arlen[gi]==0
+        arvalid[gi] && (arlen[gi] != 0) |-> arburst[gi] == 2'b01
     )
-    else $error("TBMEM: arlen[%0d] = %0d is not supported",gi,arlen[gi]);
+    else $error("TBMEM: read burst on port %0d must use INCR",gi);
 
 SVA_TBMEM_X_RREADY :
     assert property (

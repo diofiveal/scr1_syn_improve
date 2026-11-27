@@ -17,6 +17,8 @@ module scr1_pipe_ifu
     input   logic                                   pipe2ifu_stop_fetch_i,      // Stop instruction fetch
 
     // IFU <-> IMEM interface
+    input   logic                                   exu2ifu_fencei_hold_i,
+    output  logic                                   ifu2exu_imem_idle_o,
     input   logic                                   imem2ifu_req_ack_i,         // Instruction memory request acknowledgement
     output  logic                                   ifu2imem_req_o,             // Instruction memory request
     output  type_scr1_mem_cmd_e                     ifu2imem_cmd_o,             // Instruction memory command (READ/WRITE)
@@ -226,6 +228,7 @@ logic                               imem_resp_discard_req;
 logic                               imem_resp_received;
 logic                               imem_resp_vd;
 logic                               imem_handshake_done;
+logic                               imem_req;
 
 logic [15:0]                        imem_rdata_lo;
 logic [31:16]                       imem_rdata_hi;
@@ -297,6 +300,7 @@ logic [`SCR1_XLEN-1:2]              ftb_target_word;
 logic                               ftb_steer;              // FTB hit: redirect the next request
 logic                               ftb_pend_ff;            // a FTB-steered word is in flight
 logic [`SCR1_XLEN-1:2]              ftb_pend_word_ff;       // the steered word address
+logic                               steer_suppress_ftb;
 logic                               ftb_recover;            // response-time recovery (stale/miss)
 logic                               ftb_pend_match;         // response of the FTB-steered word
 logic                               ftb_match_ok;           // eval taken && target matches FTB
@@ -365,7 +369,7 @@ assign instr_lo_is_rvi = &imem2ifu_rdata_i[1:0];
 always_comb begin
     instr_type = SCR1_IFU_INSTR_NONE;
 
-    if (imem_resp_ok & ~imem_resp_discard_req) begin
+    if (imem_resp_ok & imem_resp_vd) begin
         if (new_pc_unaligned_ff) begin
             instr_type = instr_hi_is_rvi ? SCR1_IFU_INSTR_RVI_LO_NV
                                          : SCR1_IFU_INSTR_RVC_NV;
@@ -461,7 +465,7 @@ end
 
 always_comb begin
     q_wr_size = SCR1_IFU_QUEUE_WR_NONE;
-    if (~imem_resp_discard_req) begin
+    if (imem_resp_vd) begin
         if (imem_resp_ok) begin
 `ifdef SCR1_NO_DEC_STAGE
             case (instr_type)
@@ -485,11 +489,13 @@ always_comb begin
                                                           ? SCR1_IFU_QUEUE_WR_FULL
                                                           : SCR1_IFU_QUEUE_WR_NONE;
             endcase // instr_type
+`ifdef SCR1_BPU_EN
             // v19 FIX-FALSE-FLUSH: drop wrong-path halfwords on a response-time steer
             if (bpu_steer) begin
                 if (wr_suppress_all)                    q_wr_size = SCR1_IFU_QUEUE_WR_NONE;
                 else if (wr_suppress_hi)                q_wr_size = SCR1_IFU_QUEUE_WR_LO;
             end
+`endif // SCR1_BPU_EN
 `else // SCR1_NO_DEC_STAGE (4-stage)
             case (instr_type)
                 SCR1_IFU_INSTR_NONE         : q_wr_size = SCR1_IFU_QUEUE_WR_NONE;
@@ -509,7 +515,7 @@ always_comb begin
         end else if (imem_resp_er) begin
             q_wr_size = SCR1_IFU_QUEUE_WR_FULL;
         end // imem_resp_er
-    end // ~imem_resp_discard_req
+    end // imem_resp_vd
 end
 
 assign q_wr_none   = (q_wr_size == SCR1_IFU_QUEUE_WR_NONE);
@@ -518,21 +524,7 @@ assign q_wr_full   = (q_wr_size == SCR1_IFU_QUEUE_WR_FULL);
 // Write/read pointer registers
 //------------------------------------------------------------------------------
 
-assign q_flush_req = exu2ifu_pc_new_req_i | pipe2ifu_stop_fetch_i
-`ifdef SCR1_BPU_EN
-// OPTIMIZATION (2-stage only): when BPU steers on a bypassed instruction
-// (queue was empty), flush the queue to prevent wrong-path data from being
-// written behind the bypassed branch. The bypass has already delivered the
-// branch to IDU, so dropping the queue write here is lossless.
-// 4-stage MUST NOT flush here: there is no bypass, the branch itself is
-// delivered through the queue — a flush would discard the branch (v21 fix).
-`ifdef SCR1_NO_DEC_STAGE
-
-`else // SCR1_NO_DEC_STAGE
-                     | (bpu_steer & q_is_empty)
-`endif // SCR1_NO_DEC_STAGE
-`endif // SCR1_BPU_EN
-                     ;
+assign q_flush_req = exu2ifu_pc_new_req_i | pipe2ifu_stop_fetch_i;
 
 // Queue write pointer register
 assign q_wptr_upd  = q_flush_req | ~q_wr_none;
@@ -712,7 +704,7 @@ assign bpu_pred_is_hi        = new_pc_unaligned_ff | instr_hi_rvi_lo_ff;
 assign bpu_pred_instr_complete = bpu_pred_is_hi
                                 ? (instr_hi_rvi_lo_ff ? 1'b1 : ~instr_hi_is_rvi)
                                 : 1'b1;
-assign bpu_can_steer = imem_resp_ok & bpu_pred_instr_complete
+assign bpu_can_steer = imem_resp_ok & bpu_pred_instr_complete & ~exu2ifu_fencei_hold_i
 `ifdef SCR1_DBG_EN
                        & ~hdu2ifu_pbuf_fetch_i
 `endif // SCR1_DBG_EN
@@ -868,8 +860,9 @@ always_ff @(posedge clk, negedge rst_n) begin
     if (~rst_n) begin
         ftb_pend_ff      <= 1'b0;
         ftb_pend_word_ff <= '0;
-    end else if (exu2ifu_pc_new_req_i | (bpu_steer & ~steer_suppress_ftb) | ftb_recover) begin
-        // any redirect supersedes FTB bookkeeping
+    end else if (exu2ifu_pc_new_req_i) begin
+        ftb_pend_ff <= 1'b0;
+    end else if ((bpu_steer & ~steer_suppress_ftb) | ftb_recover) begin
         ftb_pend_ff <= bpu_steer & ~steer_suppress_ftb;
         ftb_pend_word_ff <= bpu_resp_word_addr;
     end else if (ftb_steer) begin
@@ -887,8 +880,8 @@ end
 assign imem_resp_er             = (imem2ifu_resp_i == SCR1_MEM_RESP_RDY_ER);
 assign imem_resp_ok             = (imem2ifu_resp_i == SCR1_MEM_RESP_RDY_OK);
 assign imem_resp_received       = imem_resp_ok | imem_resp_er;
-assign imem_resp_vd             = imem_resp_received & ~imem_resp_discard_req;
-assign imem_resp_er_discard_pnd = imem_resp_er & ~imem_resp_discard_req;
+assign imem_resp_vd             = imem_resp_received & ~imem_resp_discard_req & ~exu2ifu_fencei_hold_i;
+assign imem_resp_er_discard_pnd = imem_resp_er & ~imem_resp_discard_req & ~exu2ifu_fencei_hold_i;
 
 assign imem_handshake_done = ifu2imem_req_o & imem2ifu_req_ack_i;
 
@@ -917,8 +910,12 @@ end
 // response-time steer is suppressed (fetch is already at the target), on a
 // miss/not-taken the stream is recovered to the sequential successor.
 // Single-outstanding policy keeps bookkeeping trivial and safe for AHB.
-assign ftb_steer   = `ifdef SCR1_BPU_FTB_EN ftb_hit & ~ftb_pend_ff `else 1'b0 `endif;
+assign ftb_steer   = `ifdef SCR1_BPU_FTB_EN ftb_hit & ~ftb_pend_ff & ~exu2ifu_fencei_hold_i `else 1'b0 `endif;
+`ifdef SCR1_BPU_FTB_EN
 assign ftb_pend_match = ftb_pend_ff & (ftb_pend_word_ff == bpu_resp_word_addr);
+`else
+assign ftb_pend_match = 1'b0;
+`endif // SCR1_BPU_FTB_EN
 // recovery: the FTB-steered word does not predict taken (aliased FTB hit,
 // counter flipped) -> resume sequential fetch after the steered word
 assign ftb_recover = ftb_pend_match & ~bpu_pred_vld;
@@ -928,7 +925,6 @@ assign ftb_match_ok = ftb_pend_match & bpu_pred_vld & bpu_steer_from_ch1 &
                       (bpu_ch2_target[`SCR1_XLEN-1:2] == ftb_pend_word_ff));
 // suppress the response-time steer when the FTB already redirected to the
 // same target (double-steer would discard correct-path words)
-logic steer_suppress_ftb;
 assign steer_suppress_ftb = ftb_pend_match & bpu_pred_vld & bpu_steer &
                             ((bpu_steer_from_ch1 & (bpu_ch1_target[`SCR1_XLEN-1:2] == ftb_pend_word_ff)) |
                              (bpu_steer_from_ch2 & (bpu_ch2_target[`SCR1_XLEN-1:2] == ftb_pend_word_ff)));
@@ -995,11 +991,11 @@ assign imem_pnd_txns_q_full   = &imem_pnd_txns_cnt;
 // that subsequent IMEM instructions would be valid.
 
 `ifdef SCR1_BPU_EN
-assign imem_resp_discard_cnt_upd = exu2ifu_pc_new_req_i | imem_resp_er
-                                 | (imem_resp_ok & imem_resp_discard_req) | bpu_steer;
+assign imem_resp_discard_cnt_upd = exu2ifu_pc_new_req_i | imem_resp_er_discard_pnd
+                                 | (imem_resp_received & imem_resp_discard_req) | bpu_steer;
 `else // ~SCR1_BPU_EN
-assign imem_resp_discard_cnt_upd = exu2ifu_pc_new_req_i | imem_resp_er
-                                 | (imem_resp_ok & imem_resp_discard_req);
+assign imem_resp_discard_cnt_upd = exu2ifu_pc_new_req_i | imem_resp_er_discard_pnd
+                                 | (imem_resp_received & imem_resp_discard_req);
 `endif // SCR1_BPU_EN
 
 always_ff @(posedge clk, negedge rst_n) begin
@@ -1052,12 +1048,12 @@ assign imem_resp_discard_req = |imem_resp_discard_cnt;
 // imem_addr_next) and the pending request keeps driving it.
 `ifndef SCR1_NEW_PC_REG
 `ifdef SCR1_BPU_EN
-assign ifu2imem_req_o  = (exu2ifu_pc_new_req_i & ~imem_pnd_txns_q_full & ~pipe2ifu_stop_fetch_i)
+assign imem_req       = (exu2ifu_pc_new_req_i & ~imem_pnd_txns_q_full & ~pipe2ifu_stop_fetch_i)
                        | (ifu_fsm_fetch & ~imem_pnd_txns_q_full & q_has_free_slots `ifdef SCR1_NO_DEC_STAGE
                                                                      & ~instr_bypass_vd `endif // SCR1_NO_DEC_STAGE
                                                                     );
 `else // ~SCR1_BPU_EN
-assign ifu2imem_req_o  = (exu2ifu_pc_new_req_i & ~imem_pnd_txns_q_full & ~pipe2ifu_stop_fetch_i)
+assign imem_req       = (exu2ifu_pc_new_req_i & ~imem_pnd_txns_q_full & ~pipe2ifu_stop_fetch_i)
                        | (ifu_fsm_fetch        & ~imem_pnd_txns_q_full & q_has_free_slots);
 `endif // SCR1_BPU_EN
 `ifdef SCR1_BPU_EN
@@ -1071,18 +1067,22 @@ assign ifu2imem_addr_o = exu2ifu_pc_new_req_i
 `endif // SCR1_BPU_EN
 `else // SCR1_NEW_PC_REG
 `ifdef SCR1_BPU_EN
-assign ifu2imem_req_o  = ifu_fsm_fetch & ~imem_pnd_txns_q_full & q_has_free_slots `ifdef SCR1_NO_DEC_STAGE
+assign imem_req       = ifu_fsm_fetch & ~imem_pnd_txns_q_full & q_has_free_slots `ifdef SCR1_NO_DEC_STAGE
                        & ~instr_bypass_vd `endif // SCR1_NO_DEC_STAGE
                        ;
 assign ifu2imem_addr_o = bpu_steer            ? {bpu_target[`SCR1_XLEN-1:2], 2'b00}
                        : {imem_addr_ff, 2'b00};
 `else // ~SCR1_BPU_EN
-assign ifu2imem_req_o  = ifu_fsm_fetch & ~imem_pnd_txns_q_full & q_has_free_slots;
+assign imem_req       = ifu_fsm_fetch & ~imem_pnd_txns_q_full & q_has_free_slots;
 assign ifu2imem_addr_o = {imem_addr_ff, 2'b00};
 `endif // SCR1_BPU_EN
 `endif // SCR1_NEW_PC_REG
 
-assign ifu2imem_cmd_o  = SCR1_MEM_CMD_RD;
+// Every accepted request, including one in the top-level skid buffer,
+// remains pending until its response returns.
+assign ifu2exu_imem_idle_o = ~|imem_pnd_txns_cnt;
+assign ifu2imem_req_o      = imem_req & ~exu2ifu_fencei_hold_i;
+assign ifu2imem_cmd_o      = SCR1_MEM_CMD_RD;
 
 `ifdef SCR1_CLKCTRL_EN
 assign ifu2pipe_imem_txns_pnd_o = |imem_pnd_txns_cnt;
