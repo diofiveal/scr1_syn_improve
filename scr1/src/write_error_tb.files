@@ -1,0 +1,8 @@
+top/dcache.sv
+top/victim_icache.sv
+top/dcache_controller.sv
+top/scr1_write_buffer.sv
+top/scr1_dcache_top.sv
+top/scr1_mem_error_handler.sv
+tb/scr1_write_error_tb.sv
+tb/scr1_dcache_recovery_tb.sv

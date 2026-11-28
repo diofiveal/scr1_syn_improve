@@ -142,12 +142,12 @@ module dcache #(
                 lookup_valid_o <= valid_array[lookup_index_i];
             end
 
-            if (line_invalidate_i) begin
-                valid_array[line_invalidate_index_i] <= 1'b0;
-            end
-
             if (line_commit_i) begin
                 valid_array[line_commit_index_i] <= 1'b1;
+            end
+
+            if (line_invalidate_i) begin
+                valid_array[line_invalidate_index_i] <= 1'b0;
             end
         end
     end

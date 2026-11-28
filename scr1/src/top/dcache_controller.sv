@@ -36,9 +36,16 @@ module dcache_controller #(
     output type_scr1_mem_resp_e                       router_resp_o,
     output logic                                      controller_idle_o,
 
-    // Write-buffer interface. Cacheable STORE requests are enqueued here; the
-    // buffer returns a local response while draining the store asynchronously.
-    // READ/refill and uncached/MMIO requests keep normal memory semantics.
+    // Write-buffer recovery interface
+    input  logic                                      wb_idle_i,
+    input  logic                                      wb_fault_event_i,
+    input  logic                                      error_inv_req_i,
+    input  logic [DCACHE_ADDR_WIDTH-1:0]              error_inv_addr_i,
+    output logic                                      error_inv_done_o,
+    output logic                                      recovery_busy_o,
+
+    // Write-buffer interface. Posted STORE requests receive a local response.
+    // Reads and synchronous writes receive the response from memory.
     output logic                                      memory_req_o,
     output type_scr1_mem_cmd_e                        memory_cmd_o,
     output type_scr1_mem_width_e                      memory_width_o,
@@ -117,7 +124,7 @@ module dcache_controller #(
     localparam logic [DCACHE_REFILL_CNT_WIDTH-1:0] REFILL_LAST_CNT =
         DCACHE_REFILL_CNT_WIDTH'(DCACHE_LINE_WORDS - 1);
 
-    typedef enum logic [3:0] {
+    typedef enum logic [4:0] {
         IDLE,
         LOOKUP,
 `ifdef SCR1_DCACHE_VICTIM_EN
@@ -134,13 +141,30 @@ module dcache_controller #(
         STORE_WAIT,
         BYPASS_REQ,
         BYPASS_WAIT,
+        RECOVERY_DRAIN,
+        ERROR_INV_LOOKUP,
+        ERROR_INV_LINE,
+        REPLAY_LOOKUP,
         ERROR
     } state_dcache_e;
 
     state_dcache_e state_q;
     state_dcache_e state_d;
 
+    logic                                  recovery_pending;
+    logic                                  replay_req, replay_q;
+    logic                                  sync_error_q;
+    logic [DCACHE_ADDR_WIDTH-1:0]          inv_addr;
+    logic [DCACHE_INDEX_BITS-1:0]          inv_index;
+    logic [DCACHE_TAG_BITS-1:0]            inv_tag;
+
     assign controller_idle_o = (state_q == IDLE);
+    assign recovery_pending = wb_fault_event_i || error_inv_req_i;
+    assign recovery_busy_o = recovery_pending || (state_q == RECOVERY_DRAIN)
+                           || (state_q == ERROR_INV_LOOKUP)
+                           || (state_q == ERROR_INV_LINE) || (state_q == REPLAY_LOOKUP);
+    assign inv_tag = inv_addr[DCACHE_ADDR_WIDTH-1:DCACHE_OFFSET_BITS+DCACHE_INDEX_BITS];
+    assign inv_index = inv_addr[DCACHE_OFFSET_BITS+DCACHE_INDEX_BITS-1:DCACHE_OFFSET_BITS];
 
     // Complete transaction context belongs to the controller. The cache module
     // only stores cache lines, tags and valid bits.
@@ -205,6 +229,8 @@ module dcache_controller #(
     logic                                      evict_last_word;
     logic                                      swap_last_word;
 `endif // SCR1_DCACHE_VICTIM_EN
+
+    assign inv_addr = sync_error_q ? req_addr_q : error_inv_addr_i;
 
     // 0xFF00_0000..0xFFFF_FFFF is uncached. Detect it before starting the
     // synchronous BRAM lookup so bypass transactions do not touch cache RAM.
@@ -355,6 +381,8 @@ module dcache_controller #(
     always_comb begin
         state_d = state_q;
 
+        error_inv_done_o = 1'b0;
+        replay_req      = 1'b0;
         router_req_ack_o = 1'b0;
         router_rdata_o   = response_rdata_q;
         router_resp_o    = SCR1_MEM_RESP_NOTRDY;
@@ -428,7 +456,9 @@ module dcache_controller #(
 
         case (state_q)
             IDLE: begin
-                if (router_req_i) begin
+                if (recovery_pending) begin
+                    state_d = RECOVERY_DRAIN;
+                end else if (router_req_i) begin
                     router_req_ack_o = 1'b1;
                     perf_req_accept_o = 1'b1;
 
@@ -444,7 +474,10 @@ module dcache_controller #(
             end
 
             LOOKUP: begin
-                if (!req_valid) begin
+                if (recovery_pending) begin
+                    replay_req = 1'b1;
+                    state_d = RECOVERY_DRAIN;
+                end else if (!req_valid) begin
                     state_d = ERROR;
                 end else if (req_uncached_q) begin
                     state_d = BYPASS_REQ;
@@ -490,45 +523,50 @@ module dcache_controller #(
 
 `ifdef SCR1_DCACHE_VICTIM_EN
             VICTIM_LOOKUP: begin
-                victim_lookup_en_o = 1'b1;
+                if (recovery_pending) begin
+                    replay_req = 1'b1;
+                    state_d = RECOVERY_DRAIN;
+                end else begin
+                    victim_lookup_en_o = 1'b1;
 
-                if (req_is_store && DCACHE_NO_WRITE_ALLOCATE) begin
-                    // Preserve strict no-write-allocate semantics. Do not
-                    // promote the line into L1; merely discard a stale victim
-                    // copy before enqueueing the write-through store.
-                    if (victim_lookup_hit_i) begin
-                        victim_invalidate_en_o    = 1'b1;
-                        victim_invalidate_entry_o = victim_lookup_entry_i;
-                        perf_victim_store_invalidate_o = 1'b1;
-                    end
-                    state_d = STORE_REQ;
-                end else if (victim_lookup_hit_i) begin
-                    // LOAD miss (or legacy write-allocate STORE miss) resolved
-                    // by Victim. Capture the complete victim line. If L1 is
-                    // occupied, read its complete line before doing the swap.
-                    victim_hit_event        = 1'b1;
-                    perf_victim_word_hit_o  = 1'b1;
+                    if (req_is_store && DCACHE_NO_WRITE_ALLOCATE) begin
+                        // Preserve strict no-write-allocate semantics. Do not
+                        // promote the line into L1; merely discard a stale victim
+                        // copy before enqueueing the write-through store.
+                        if (victim_lookup_hit_i) begin
+                            victim_invalidate_en_o    = 1'b1;
+                            victim_invalidate_entry_o = victim_lookup_entry_i;
+                            perf_victim_store_invalidate_o = 1'b1;
+                        end
+                        state_d = STORE_REQ;
+                    end else if (victim_lookup_hit_i) begin
+                        // LOAD miss (or legacy write-allocate STORE miss) resolved
+                        // by Victim. Capture the complete victim line. If L1 is
+                        // occupied, read its complete line before doing the swap.
+                        victim_hit_event        = 1'b1;
+                        perf_victim_word_hit_o  = 1'b1;
 
-                    if (cache_lookup_valid_i) begin
+                        if (cache_lookup_valid_i) begin
+                            evict_start_event = 1'b1;
+                            state_d = EVICT_READ_REQ;
+                        end else begin
+                            // Promotion into an invalid L1 slot is not a swap; the
+                            // source victim entry is simply freed.
+                            victim_invalidate_en_o    = 1'b1;
+                            victim_invalidate_entry_o = victim_lookup_entry_i;
+                            state_d = SWAP_L1_WRITE;
+                        end
+                    end else if (cache_lookup_valid_i) begin
+                        // True L1+Victim miss. Preserve the displaced clean L1
+                        // line in Victim before starting the memory refill.
                         evict_start_event = 1'b1;
                         state_d = EVICT_READ_REQ;
                     end else begin
-                        // Promotion into an invalid L1 slot is not a swap; the
-                        // source victim entry is simply freed.
-                        victim_invalidate_en_o    = 1'b1;
-                        victim_invalidate_entry_o = victim_lookup_entry_i;
-                        state_d = SWAP_L1_WRITE;
+                        // Cold miss: no useful L1 line needs to be preserved.
+                        cache_line_invalidate_o = 1'b1;
+                        refill_start_event      = 1'b1;
+                        state_d = REFILL_REQ;
                     end
-                end else if (cache_lookup_valid_i) begin
-                    // True L1+Victim miss. Preserve the displaced clean L1
-                    // line in Victim before starting the memory refill.
-                    evict_start_event = 1'b1;
-                    state_d = EVICT_READ_REQ;
-                end else begin
-                    // Cold miss: no useful L1 line needs to be preserved.
-                    cache_line_invalidate_o = 1'b1;
-                    refill_start_event      = 1'b1;
-                    state_d = REFILL_REQ;
                 end
             end
 
@@ -593,7 +631,12 @@ module dcache_controller #(
                     cache_line_commit_index_o = req_index_q;
                     cache_line_commit_tag_o   = req_tag_q;
 
-                    if (req_is_store) begin
+                    if (recovery_pending) begin
+                        // Finish the local swap, then hide its result until
+                        // recovery has removed the failed line and we replay.
+                        replay_req = 1'b1;
+                        state_d = RECOVERY_DRAIN;
+                    end else if (req_is_store) begin
                         // Only reachable for legacy write-allocate mode.
                         state_d = STORE_REQ;
                     end else begin
@@ -613,7 +656,7 @@ module dcache_controller #(
 `endif // SCR1_DCACHE_VICTIM_EN
 
             REFILL_REQ: begin
-                memory_req_o   = 1'b1;
+                memory_req_o   = !error_inv_req_i;
                 memory_cmd_o   = SCR1_MEM_CMD_RD;
                 memory_width_o = SCR1_MEM_WIDTH_WORD;
 
@@ -630,6 +673,9 @@ module dcache_controller #(
                         perf_refill_burst_o = 1'b1;
                     end
                     state_d = REFILL_WAIT;
+                end else if (recovery_pending) begin
+                    replay_req = 1'b1;
+                    state_d = RECOVERY_DRAIN;
                 end
             end
 
@@ -721,9 +767,9 @@ module dcache_controller #(
             end
 
             STORE_REQ: begin
-                // For cacheable stores, memory_req_ack_i is the write-buffer
-                // enqueue handshake. The local completion arrives in STORE_WAIT.
-                memory_req_o   = 1'b1;
+                // ACK accepts the request. STORE_WAIT gets either the posted
+                // completion or the real response of a synchronous store.
+                memory_req_o   = !error_inv_req_i;
                 memory_cmd_o   = SCR1_MEM_CMD_WR;
                 memory_width_o = req_width_q;
                 memory_addr_o  = req_addr_q;
@@ -732,6 +778,9 @@ module dcache_controller #(
 
                 if (memory_req_ack_i) begin
                     state_d = STORE_WAIT;
+                end else if (recovery_pending) begin
+                    replay_req = 1'b1;
+                    state_d = RECOVERY_DRAIN;
                 end
             end
 
@@ -748,12 +797,13 @@ module dcache_controller #(
                     router_resp_o = SCR1_MEM_RESP_RDY_OK;
                     state_d = IDLE;
                 end else if (memory_resp_i == SCR1_MEM_RESP_RDY_ER) begin
-                    state_d = ERROR;
+                    // A synchronous write may have modified memory partially.
+                    state_d = ERROR_INV_LOOKUP;
                 end
             end
 
             BYPASS_REQ: begin
-                memory_req_o   = 1'b1;
+                memory_req_o   = !error_inv_req_i;
                 memory_cmd_o   = req_is_store ? SCR1_MEM_CMD_WR
                                               : SCR1_MEM_CMD_RD;
                 memory_width_o = req_width_q;
@@ -763,6 +813,9 @@ module dcache_controller #(
 
                 if (memory_req_ack_i) begin
                     state_d = BYPASS_WAIT;
+                end else if (recovery_pending) begin
+                    replay_req = 1'b1;
+                    state_d = RECOVERY_DRAIN;
                 end
             end
 
@@ -786,6 +839,49 @@ module dcache_controller #(
                 end
             end
 
+            RECOVERY_DRAIN: begin
+                // Pass-through traffic and a posted bus write are mutually
+                // exclusive. The paused request can be replayed after drain.
+                if (wb_idle_i && !wb_fault_event_i) begin
+                    if (error_inv_req_i) begin
+                        state_d = ERROR_INV_LOOKUP;
+                    end else begin
+                        state_d = replay_q ? REPLAY_LOOKUP : IDLE;
+                    end
+                end
+            end
+
+            ERROR_INV_LOOKUP: begin
+                cache_lookup_en_o    = 1'b1;
+                cache_lookup_index_o = inv_index;
+                state_d = ERROR_INV_LINE;
+            end
+
+            ERROR_INV_LINE: begin
+                cache_line_invalidate_o = cache_lookup_valid_i && (cache_lookup_tag_i == inv_tag);
+                cache_line_invalidate_index_o = inv_index;
+                error_inv_done_o = !sync_error_q;
+                state_d = sync_error_q ? ERROR : RECOVERY_DRAIN;
+`ifdef SCR1_DCACHE_VICTIM_EN
+                victim_lookup_en_o    = 1'b1;
+                victim_lookup_tag_o   = inv_tag;
+                victim_lookup_index_o = inv_index;
+                if (victim_lookup_hit_i) begin
+                    victim_invalidate_en_o    = 1'b1;
+                    victim_invalidate_entry_o = victim_lookup_entry_i;
+                    error_inv_done_o = 1'b0;
+                    state_d = ERROR_INV_LINE;
+                end
+`endif // SCR1_DCACHE_VICTIM_EN
+            end
+
+            REPLAY_LOOKUP: begin
+                cache_lookup_en_o          = !req_uncached_q;
+                cache_lookup_index_o       = req_index_q;
+                cache_lookup_word_offset_o = req_word_offset_q;
+                state_d = LOOKUP;
+            end
+
             ERROR: begin
                 router_resp_o = SCR1_MEM_RESP_RDY_ER;
                 state_d = IDLE;
@@ -804,6 +900,8 @@ module dcache_controller #(
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state_q            <= IDLE;
+            replay_q           <= 1'b0;
+            sync_error_q       <= 1'b0;
             req_addr_q         <= '0;
             req_tag_q          <= '0;
             req_index_q        <= '0;
@@ -831,7 +929,19 @@ module dcache_controller #(
         end else begin
             state_q <= state_d;
 
-            if ((state_q == IDLE) && router_req_i) begin
+            if (replay_req) begin
+                replay_q <= 1'b1;
+            end else if (state_q == REPLAY_LOOKUP) begin
+                replay_q <= 1'b0;
+            end
+
+            if ((state_q == STORE_WAIT) && (state_d == ERROR_INV_LOOKUP)) begin
+                sync_error_q <= 1'b1;
+            end else if (state_q == ERROR) begin
+                sync_error_q <= 1'b0;
+            end
+
+            if (router_req_i && router_req_ack_o) begin
                 req_addr_q        <= router_addr_i;
                 req_tag_q         <= incoming_tag;
                 req_index_q       <= incoming_index;

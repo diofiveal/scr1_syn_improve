@@ -188,6 +188,12 @@ parameter bit [`SCR1_DMEM_AWIDTH-1:0]   SCR1_TIMER_ADDR_PATTERN     = 'h00490000
 
 `endif // SCR1_ARCH_CUSTOM
 
+// Local platform MMIO and the RAM window mapped by sim/tests/common/link*.ld.
+parameter bit [`SCR1_DMEM_AWIDTH-1:0]   SCR1_MEM_ERR_ADDR_MASK      = 'hFFFFFFE0;
+parameter bit [`SCR1_DMEM_AWIDTH-1:0]   SCR1_MEM_ERR_ADDR_PATTERN   = 'h00490020;
+parameter bit [`SCR1_DMEM_AWIDTH-1:0]   SCR1_POSTED_RAM_ADDR_MASK   = 'hFFFF0000;
+parameter bit [`SCR1_DMEM_AWIDTH-1:0]   SCR1_POSTED_RAM_ADDR_BASE   = 'h00000000;
+
 
 //------------------------------------------------------------------------------
 // TARGET-SPECIFIC OPTIONS

@@ -6,6 +6,9 @@ module scr1_dcache #(
     parameter int unsigned DCACHE_LINE_BYTES        = 16,
     parameter int unsigned DCACHE_WAYS               = 1,
     parameter int unsigned DCACHE_WRITE_BUFFER_DEPTH = 4,
+    parameter bit          POSTED_WRITE_ENABLE = 1'b1,
+    parameter logic [`SCR1_DMEM_AWIDTH-1:0] POSTED_WRITE_MASK = SCR1_POSTED_RAM_ADDR_MASK,
+    parameter logic [`SCR1_DMEM_AWIDTH-1:0] POSTED_WRITE_BASE = SCR1_POSTED_RAM_ADDR_BASE,
     // 1: STORE miss bypasses allocation/refill; 0: legacy write-allocate.
     parameter bit          DCACHE_NO_WRITE_ALLOCATE  = 1'b1,
     parameter bit          DCACHE_AXI_BURST_ENABLE   = 1'b1,
@@ -27,6 +30,12 @@ module scr1_dcache #(
     output logic [`SCR1_DMEM_DWIDTH-1:0] router_rdata_o,
     output type_scr1_mem_resp_e          router_resp_o,
     output logic                         dcache_idle_o,
+    output logic                         recovery_busy_o,
+    output logic                         wb_fault_valid_o,
+    output logic [`SCR1_DMEM_AWIDTH-1:0] wb_fault_addr_o,
+    output logic [`SCR1_DMEM_DWIDTH-1:0] wb_fault_data_o,
+    output type_scr1_mem_width_e         wb_fault_width_o,
+    input  logic                         wb_fault_ack_i,
 
     // AHB / AXI bridge interface
     output logic                         memory_req_o,
@@ -86,6 +95,11 @@ module scr1_dcache #(
 
     logic                                     controller_idle;
     logic                                     wb_idle;
+    logic                                     wb_posted;
+    logic                                     wb_fault_event;
+    logic                                     error_inv_req;
+    logic [DCACHE_ADDR_WIDTH-1:0]             error_inv_addr;
+    logic                                     error_inv_done;
 
     // Controller <-> cache lookup
     logic                                     cache_lookup_en;
@@ -216,6 +230,12 @@ module scr1_dcache #(
         .DCACHE_MAX_READ_BURST_BEATS (DCACHE_MAX_READ_BURST_BEATS)
     ) i_dcache_controller (
         .controller_idle_o           (controller_idle),
+        .wb_idle_i                   (wb_idle),
+        .wb_fault_event_i            (wb_fault_event),
+        .error_inv_req_i             (error_inv_req),
+        .error_inv_addr_i            (error_inv_addr),
+        .error_inv_done_o            (error_inv_done),
+        .recovery_busy_o             (recovery_busy_o),
         .clk                         (clk),
         .rst_n                       (rst_n),
 
@@ -333,10 +353,13 @@ module scr1_dcache #(
     );
 `endif // SCR1_DCACHE_VICTIM_EN
 
-    assign dcache_idle_o = controller_idle && wb_idle;
+    assign dcache_idle_o = controller_idle && wb_idle && !recovery_busy_o;
+    assign wb_posted = POSTED_WRITE_ENABLE
+                    && (ctrl_memory_addr[DCACHE_ADDR_WIDTH-1 -: 8] != 8'hFF)
+                    && ((ctrl_memory_addr & POSTED_WRITE_MASK) == POSTED_WRITE_BASE);
 
-    // Ordered 4-entry write buffer. Cacheable stores are accepted into the
-    // FIFO; reads/refills and MMIO accesses drain older stores and pass through.
+    // Ordered 4-entry write buffer. Posted stores are accepted into the
+    // FIFO; reads/refills and synchronous stores drain older stores and pass through.
     scr1_write_buffer #(
         .ADDR_WIDTH        (DCACHE_ADDR_WIDTH),
         .DATA_WIDTH        (DCACHE_DATA_WIDTH),
@@ -351,6 +374,16 @@ module scr1_dcache #(
         .dcache_addr_i     (ctrl_memory_addr),
         .dcache_wdata_i     (ctrl_memory_wdata),
         .dcache_burst_len_i (ctrl_memory_burst_len),
+        .dcache_posted_i    (wb_posted),
+        .wb_fault_event_o   (wb_fault_event),
+        .wb_fault_valid_o   (wb_fault_valid_o),
+        .wb_fault_addr_o    (wb_fault_addr_o),
+        .wb_fault_data_o    (wb_fault_data_o),
+        .wb_fault_width_o   (wb_fault_width_o),
+        .wb_fault_ack_i     (wb_fault_ack_i),
+        .error_inv_req_o    (error_inv_req),
+        .error_inv_addr_o   (error_inv_addr),
+        .error_inv_done_i   (error_inv_done),
         .dcache_req_ack_o   (ctrl_memory_req_ack),
         .dcache_rvalid_o    (ctrl_memory_rvalid),
         .dcache_rlast_o     (ctrl_memory_rlast),

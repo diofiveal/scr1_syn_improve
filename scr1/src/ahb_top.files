@@ -3,6 +3,7 @@ top/scr1_imem_router.sv
 top/scr1_dp_memory.sv
 top/scr1_tcm.sv
 top/scr1_timer.sv
+top/scr1_mem_error_handler.sv
 top/icache.sv
 top/victim_icache.sv
 top/icache_controller.sv

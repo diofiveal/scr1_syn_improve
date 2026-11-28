@@ -4,12 +4,12 @@
 // -----------------------------------------------------------------------------
 // SCR1 4-entry write buffer
 // -----------------------------------------------------------------------------
-// Ordered FIFO for cacheable write-through stores issued by L1 D-cache.
+// Ordered FIFO for posted write-through stores issued by L1 D-cache.
 //
-// Cacheable writes are acknowledged when they are accepted into the FIFO and
+// Posted writes are acknowledged when they are accepted into the FIFO and
 // receive a local RDY_OK on the following cycle. The dcache controller therefore
 // does not wait for the backing-memory response.
-// Reads and MMIO/uncached writes are never buffered: they are allowed through
+// Reads and synchronous writes are allowed through
 // only after all older buffered stores have drained, preserving memory order.
 //
 // The FIFO payload memories are intentionally not reset. Only pointers/count
@@ -31,6 +31,7 @@ module scr1_write_buffer #(
     input  logic [ADDR_WIDTH-1:0]        dcache_addr_i,
     input  logic [DATA_WIDTH-1:0]        dcache_wdata_i,
     input  logic [7:0]                   dcache_burst_len_i,
+    input  logic                         dcache_posted_i,
 
     output logic                         dcache_req_ack_o,
     output logic                         dcache_rvalid_o,
@@ -51,6 +52,17 @@ module scr1_write_buffer #(
     input  logic                         memory_rlast_i,
     input  logic [DATA_WIDTH-1:0]        memory_rdata_i,
     input  type_scr1_mem_resp_e          memory_resp_i,
+
+    // Independent diagnostic and cache-recovery consumers.
+    output logic                         wb_fault_event_o,
+    output logic                         wb_fault_valid_o,
+    output logic [ADDR_WIDTH-1:0]        wb_fault_addr_o,
+    output logic [DATA_WIDTH-1:0]        wb_fault_data_o,
+    output type_scr1_mem_width_e         wb_fault_width_o,
+    input  logic                         wb_fault_ack_i,
+    output logic                         error_inv_req_o,
+    output logic [ADDR_WIDTH-1:0]        error_inv_addr_o,
+    input  logic                         error_inv_done_i,
 
     // Status / monitoring
     output logic                         buffer_full_o,
@@ -106,7 +118,6 @@ module scr1_write_buffer #(
 
     logic dcache_is_write;
     logic dcache_is_read;
-    logic dcache_is_mmio;
     logic dcache_is_bufferable_write;
     logic dcache_is_passthrough;
 
@@ -115,6 +126,21 @@ module scr1_write_buffer #(
     logic push_event;
     logic pop_event;
     logic pt_accept_event;
+
+    // At the first error the cache stops accepting requests. Only the one
+    // active store can still enqueue, including on a full FIFO pop.
+    localparam int unsigned ERROR_DEPTH = BUFFER_DEPTH + 1;
+    localparam int unsigned ERROR_PTR_WIDTH = $clog2(ERROR_DEPTH);
+    localparam int unsigned ERROR_COUNT_WIDTH = $clog2(ERROR_DEPTH + 1);
+    logic [ADDR_WIDTH-1:0]        error_addr_q [0:ERROR_DEPTH-1];
+    logic [ERROR_PTR_WIDTH-1:0]  error_wr_ptr_q, error_rd_ptr_q;
+    logic [ERROR_COUNT_WIDTH-1:0] error_count_q;
+
+    function automatic logic [ERROR_PTR_WIDTH-1:0] error_ptr_inc (
+        input logic [ERROR_PTR_WIDTH-1:0] ptr
+    );
+        return (ptr == ERROR_PTR_WIDTH'(ERROR_DEPTH - 1)) ? '0 : ptr + 1'b1;
+    endfunction
 
     function automatic logic [PTR_WIDTH-1:0] ptr_inc (
         input logic [PTR_WIDTH-1:0] ptr
@@ -131,13 +157,9 @@ module scr1_write_buffer #(
     assign dcache_is_write = (dcache_cmd_i == SCR1_MEM_CMD_WR);
     assign dcache_is_read  = (dcache_cmd_i == SCR1_MEM_CMD_RD);
 
-    // Same uncached/MMIO window used by the current D-cache controller.
-    assign dcache_is_mmio =
-        (dcache_addr_i[ADDR_WIDTH-1 -: 8] == 8'hFF);
-
-    assign dcache_is_bufferable_write = dcache_is_write && !dcache_is_mmio;
+    assign dcache_is_bufferable_write = dcache_is_write && dcache_posted_i;
     assign dcache_is_passthrough =
-        dcache_is_read || (dcache_is_write && dcache_is_mmio);
+        dcache_is_read || (dcache_is_write && !dcache_posted_i);
 
     assign buffer_empty_o = (count_q == '0);
     // A buffered entry remains occupied through the backing-memory response.
@@ -152,7 +174,9 @@ module scr1_write_buffer #(
         || (memory_resp_i == SCR1_MEM_RESP_RDY_ER);
 
     // A queued store owns the memory port whenever the bus FSM is idle.
-    assign drain_req_active = (bus_state_q == BUS_IDLE) && !buffer_empty_o;
+    // Reserve the diagnostic slot before handing a write to the bridge.
+    assign drain_req_active = (bus_state_q == BUS_IDLE) && !buffer_empty_o
+                           && (!wb_fault_valid_o || wb_fault_ack_i);
 
     // A buffered store is removed only on a terminal backing-memory response.
     // The second term covers a zero-latency req_ack+resp implementation.
@@ -167,6 +191,10 @@ module scr1_write_buffer #(
         dcache_req_i
         && dcache_is_bufferable_write
         && (!buffer_full_o || pop_event);
+
+    assign wb_fault_event_o = pop_event && (memory_resp_i == SCR1_MEM_RESP_RDY_ER);
+    assign error_inv_req_o  = (error_count_q != '0);
+    assign error_inv_addr_o = error_addr_q[error_rd_ptr_q];
 
     assign pt_accept_event =
         (bus_state_q == BUS_IDLE)
@@ -206,14 +234,14 @@ module scr1_write_buffer #(
         memory_wdata_o     = '0;
         memory_burst_len_o = 8'd0;
 
-        // Cacheable stores are accepted at FIFO enqueue. A local RDY_OK
+        // Posted stores are accepted at FIFO enqueue. A local RDY_OK
         // response is generated on the following cycle, matching the existing
         // D-cache STORE_REQ -> STORE_WAIT protocol.
         if (dcache_is_bufferable_write && dcache_req_i) begin
             dcache_req_ack_o = !buffer_full_o || pop_event;
         end
 
-        // One-cycle-later local completion for an enqueued cacheable STORE.
+        // One-cycle-later local completion for an enqueued posted STORE.
         // Backing-memory write responses are consumed internally by the buffer.
         if (dcache_write_resp_pending_q) begin
             dcache_rdata_o = '0;
@@ -222,7 +250,7 @@ module scr1_write_buffer #(
 
         case (bus_state_q)
             BUS_IDLE: begin
-                if (!buffer_empty_o) begin
+                if (drain_req_active) begin
                     // Drain oldest buffered store first.
                     memory_req_o   = 1'b1;
                     memory_cmd_o   = SCR1_MEM_CMD_WR;
@@ -237,8 +265,8 @@ module scr1_write_buffer #(
                             bus_state_d = BUS_WB_WAIT;
                         end
                     end
-                end else if (dcache_req_i && dcache_is_passthrough) begin
-                    // Reads/refills and MMIO writes are synchronous pass-through
+                end else if (buffer_empty_o && dcache_req_i && dcache_is_passthrough) begin
+                    // Reads/refills and synchronous writes are pass-through
                     // transactions and can start only after older stores drain.
                     memory_req_o       = 1'b1;
                     memory_cmd_o       = dcache_cmd_i;
@@ -322,6 +350,13 @@ module scr1_write_buffer #(
             read_ptr_q        <= '0;
             count_q                    <= '0;
             write_error_q              <= 1'b0;
+            wb_fault_valid_o           <= 1'b0;
+            wb_fault_addr_o            <= '0;
+            wb_fault_data_o            <= '0;
+            wb_fault_width_o           <= SCR1_MEM_WIDTH_WORD;
+            error_wr_ptr_q             <= '0;
+            error_rd_ptr_q             <= '0;
+            error_count_q              <= '0;
             dcache_write_resp_pending_q <= 1'b0;
             pt_resp_latched_q          <= 1'b0;
             pt_rvalid_q                <= 1'b0;
@@ -365,12 +400,25 @@ module scr1_write_buffer #(
                 dcache_write_resp_pending_q <= 1'b0;
             end
 
-            // A failed asynchronous buffered write cannot be returned to the
-            // retired CPU store. Record a sticky error and retire the FIFO entry
-            // to avoid a permanent deadlock on a completed bus-error response.
-            if (pop_event && (memory_resp_i == SCR1_MEM_RESP_RDY_ER)) begin
-                write_error_q <= 1'b1;
+            if (wb_fault_event_o) begin
+                write_error_q   <= 1'b1;
+                wb_fault_valid_o <= 1'b1;
+                wb_fault_addr_o  <= addr_fifo_q[read_ptr_q];
+                wb_fault_data_o  <= data_fifo_q[read_ptr_q];
+                wb_fault_width_o <= width_fifo_q[read_ptr_q];
+                error_addr_q[error_wr_ptr_q] <= addr_fifo_q[read_ptr_q];
+                error_wr_ptr_q <= error_ptr_inc(error_wr_ptr_q);
+            end else if (wb_fault_ack_i) begin
+                wb_fault_valid_o <= 1'b0;
             end
+            if (error_inv_done_i) begin
+                error_rd_ptr_q <= error_ptr_inc(error_rd_ptr_q);
+            end
+            case ({wb_fault_event_o, error_inv_done_i})
+                2'b10: error_count_q <= error_count_q + 1'b1;
+                2'b01: error_count_q <= error_count_q - 1'b1;
+                default: begin end
+            endcase
 
             // Capture a same-cycle pass-through response. The AXI bridge gates
             // RREADY until the request entry is live, so this is mainly a safety
@@ -399,9 +447,27 @@ module scr1_write_buffer #(
         end
     end
 
+    logic [ADDR_WIDTH-1:0] expected_fault_addr = '0;
+    logic [ADDR_WIDTH-1:0] expected_fault_mask = '1;
+    int unsigned expected_fault_count = 0;
+    int unsigned expected_fault_left;
+
+    initial begin
+        void'($value$plusargs("write_fault_addr=%h", expected_fault_addr));
+        void'($value$plusargs("write_fault_mask=%h", expected_fault_mask));
+        void'($value$plusargs("write_fault_count=%d", expected_fault_count));
+    end
+
     always_ff @(posedge clk) begin
-        if (rst_n && pop_event && (memory_resp_i == SCR1_MEM_RESP_RDY_ER)) begin
-            $error("scr1_write_buffer: backing-memory write failed");
+        if (!rst_n) begin
+            expected_fault_left <= expected_fault_count;
+        end else if (wb_fault_event_o) begin
+            if ((expected_fault_left != 0) &&
+                ((addr_fifo_q[read_ptr_q] & expected_fault_mask) == (expected_fault_addr & expected_fault_mask))) begin
+                expected_fault_left <= expected_fault_left - 1;
+            end else begin
+                $error("scr1_write_buffer: unexpected backing-memory write failure at %h", addr_fifo_q[read_ptr_q]);
+            end
         end
 
         if (rst_n && (bus_state_q == BUS_PT_WAIT)

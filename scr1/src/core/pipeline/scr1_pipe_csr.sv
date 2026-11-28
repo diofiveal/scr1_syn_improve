@@ -996,9 +996,13 @@ assign csr2exu_mstatus_mie_up_o = csr_mstatus_upd | csr_mie_upd | e_mret;
 
 // New PC multiplexer
 `ifndef SCR1_MTVEC_MODE_EN
-assign csr2exu_new_pc_o = (exu2csr_mret_instr_i & ~exu2csr_take_irq_i)
-                        ? csr_mepc
-                        : {csr_mtvec_base, SCR1_CSR_MTVEC_BASE_ZERO_BITS'(0)};
+always_comb begin
+    if (exu2csr_mret_instr_i & ~exu2csr_take_irq_i) begin
+        csr2exu_new_pc_o = csr_mepc;
+    end else begin
+        csr2exu_new_pc_o = {csr_mtvec_base, SCR1_CSR_MTVEC_BASE_ZERO_BITS'(0)};
+    end
+end
 `else // SCR1_MTVEC_MODE_EN
 always_comb begin
     if (exu2csr_mret_instr_i & ~exu2csr_take_irq_i) begin

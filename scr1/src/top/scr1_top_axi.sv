@@ -22,6 +22,13 @@ module scr1_top_axi #(
 `ifdef SCR1_DCACHE_VICTIM_EN
     parameter int unsigned SCR1_DCACHE_VICTIM_LINES = 4,
 `endif
+    parameter bit SCR1_POSTED_WRITE_ENABLE = 1'b1,
+    parameter logic [`SCR1_DMEM_AWIDTH-1:0] SCR1_MEM_ERROR_MMIO_BASE = SCR1_MEM_ERR_ADDR_PATTERN,
+    parameter logic [`SCR1_DMEM_AWIDTH-1:0] SCR1_POSTED_WRITE_MASK = SCR1_POSTED_RAM_ADDR_MASK,
+    parameter logic [`SCR1_DMEM_AWIDTH-1:0] SCR1_POSTED_WRITE_BASE = SCR1_POSTED_RAM_ADDR_BASE,
+`ifdef SCR1_IPIC_EN
+    parameter int unsigned SCR1_MEM_ERROR_IRQ_LINE = SCR1_IRQ_LINES_NUM - 1,
+`endif
     // 1: no-write-allocate on cacheable STORE miss; 0: legacy write-allocate.
     parameter bit SCR1_DCACHE_NO_WRITE_ALLOCATE = 1'b1
 ) (
@@ -175,6 +182,27 @@ logic                                               axi_rst_n;
 `ifdef SCR1_DBG_EN
 logic                                               tapc_trst_n;
 `endif // SCR1_DBG_EN
+
+// Late write error and local diagnostic registers
+logic                         mem_error_irq;
+logic                         mem_error_req_ack, mem_error_req;
+type_scr1_mem_cmd_e           mem_error_cmd;
+type_scr1_mem_width_e         mem_error_width;
+logic [`SCR1_DMEM_AWIDTH-1:0] mem_error_addr;
+logic [`SCR1_DMEM_DWIDTH-1:0] mem_error_wdata, mem_error_rdata;
+type_scr1_mem_resp_e          mem_error_resp;
+logic                         dcache_recovery_busy;
+logic                         wb_fault_ack, wb_fault_valid;
+logic [`SCR1_DMEM_AWIDTH-1:0] wb_fault_addr;
+logic [`SCR1_DMEM_DWIDTH-1:0] wb_fault_data;
+type_scr1_mem_width_e         wb_fault_width;
+`ifdef SCR1_IPIC_EN
+logic [SCR1_IRQ_LINES_NUM-1:0] core_irq_lines;
+// The configured line is reserved by the platform for the memory IRQ.
+for (genvar irq = 0; irq < SCR1_IRQ_LINES_NUM; irq++) begin : gen_irq_lines
+    assign core_irq_lines[irq] = (irq == SCR1_MEM_ERROR_IRQ_LINE) ? mem_error_irq : irq_lines[irq];
+end
+`endif
 
 // Memory barrier interface
 logic                                               dcache_idle;
@@ -453,9 +481,9 @@ scr1_core_top i_core_top (
 
     // IRQ
 `ifdef SCR1_IPIC_EN
-    .core_irq_lines_i           (irq_lines        ),
+    .core_irq_lines_i           (core_irq_lines   ),
 `else // SCR1_IPIC_EN
-    .core_irq_ext_i             (ext_irq          ),
+    .core_irq_ext_i             (ext_irq | mem_error_irq),
 `endif // SCR1_IPIC_EN
     .core_irq_soft_i            (soft_irq         ),
     .core_irq_mtimer_i          (timer_irq        ),
@@ -727,8 +755,9 @@ scr1_dmem_router #(
 `endif // SCR1_TCM_EN
 
     .SCR1_PORT2_ADDR_MASK       (SCR1_TIMER_ADDR_MASK),
-    .SCR1_PORT2_ADDR_PATTERN    (SCR1_TIMER_ADDR_PATTERN)
-
+    .SCR1_PORT2_ADDR_PATTERN    (SCR1_TIMER_ADDR_PATTERN),
+    .SCR1_PORT3_ADDR_MASK       (SCR1_MEM_ERR_ADDR_MASK),
+    .SCR1_PORT3_ADDR_PATTERN    (SCR1_MEM_ERROR_MMIO_BASE)
 ) i_dmem_router (
     .rst_n          (core_rst_n_local    ),
     .clk            (clk                 ),
@@ -791,9 +820,41 @@ scr1_dmem_router #(
     .port0_addr     (dcache_dmem_addr),
     .port0_wdata    (dcache_dmem_wdata),
     .port0_rdata    (dcache_dmem_rdata),
-    .port0_resp     (dcache_dmem_resp)
+    .port0_resp     (dcache_dmem_resp),
+
+    .port3_req_ack  (mem_error_req_ack),
+    .port3_req      (mem_error_req),
+    .port3_cmd      (mem_error_cmd),
+    .port3_width    (mem_error_width),
+    .port3_addr     (mem_error_addr),
+    .port3_wdata    (mem_error_wdata),
+    .port3_rdata    (mem_error_rdata),
+    .port3_resp     (mem_error_resp)
 );
+scr1_mem_error_handler i_mem_error_handler (
+    .clk              (clk),
+    .rst_n            (core_rst_n_local),
+    .req_i            (mem_error_req),
+    .cmd_i            (mem_error_cmd),
+    .width_i          (mem_error_width),
+    .offset_i         (mem_error_addr[4:0]),
+    .wdata_i          (mem_error_wdata),
+    .req_ack_o        (mem_error_req_ack),
+    .rdata_o          (mem_error_rdata),
+    .resp_o           (mem_error_resp),
+    .fault_valid_i    (wb_fault_valid),
+    .fault_addr_i     (wb_fault_addr),
+    .fault_data_i     (wb_fault_data),
+    .fault_width_i    (wb_fault_width),
+    .fault_ack_o      (wb_fault_ack),
+    .recovery_busy_i  (dcache_recovery_busy),
+    .mem_error_irq_o  (mem_error_irq)
+);
+
 scr1_dcache #(
+    .POSTED_WRITE_ENABLE       (SCR1_POSTED_WRITE_ENABLE),
+    .POSTED_WRITE_MASK         (SCR1_POSTED_WRITE_MASK),
+    .POSTED_WRITE_BASE         (SCR1_POSTED_WRITE_BASE),
     .DCACHE_LINE_BYTES         (SCR1_DCACHE_LINE_BYTES),
     .DCACHE_WRITE_BUFFER_DEPTH (SCR1_DCACHE_WRITE_BUFFER_DEPTH),
     .DCACHE_NO_WRITE_ALLOCATE  (SCR1_DCACHE_NO_WRITE_ALLOCATE),
@@ -804,6 +865,12 @@ scr1_dcache #(
     .DCACHE_MAX_READ_BURST_BEATS (SCR1_AXI_MAX_READ_BURST_BEATS)
 ) i_dcache (
     .dcache_idle_o       (dcache_idle),
+    .recovery_busy_o     (dcache_recovery_busy),
+    .wb_fault_valid_o    (wb_fault_valid),
+    .wb_fault_addr_o     (wb_fault_addr),
+    .wb_fault_data_o     (wb_fault_data),
+    .wb_fault_width_o    (wb_fault_width),
+    .wb_fault_ack_i      (wb_fault_ack),
     .clk                (clk),
     .rst_n              (core_rst_n_local),
 

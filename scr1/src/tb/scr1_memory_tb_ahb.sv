@@ -177,6 +177,25 @@ logic   [SCR1_AHB_WIDTH-1:0]    dmem_req_ack_stall;
 bit                             dmem_req_ack_rnd;
 logic                           dmem_req_ack;
 logic                           dmem_req_ack_nc;
+
+logic [SCR1_AHB_WIDTH-1:0] write_fault_addr = 0;
+logic [SCR1_AHB_WIDTH-1:0] write_fault_mask = '1;
+int unsigned write_fault_count = 0;
+int unsigned write_fault_skip = 0;
+bit write_fault_partial;
+
+int unsigned write_fault_delay = 0;
+int unsigned write_fault_left_q, write_fault_skip_q, write_fault_wait_q;
+logic        write_fault_match, write_fault, write_fault_last_q;
+
+initial begin
+    void'($value$plusargs("write_fault_addr=%h", write_fault_addr));
+    void'($value$plusargs("write_fault_mask=%h", write_fault_mask));
+    void'($value$plusargs("write_fault_count=%d", write_fault_count));
+    void'($value$plusargs("write_fault_skip=%d", write_fault_skip));
+    write_fault_partial = $test$plusargs("write_fault_partial");
+    void'($value$plusargs("write_fault_delay=%d", write_fault_delay));
+end
 logic   [3:0]                   dmem_be;
 type_scr1_ahb_state_e           dmem_ahb_state;
 logic   [SCR1_AHB_WIDTH-1:0]    dmem_ahb_addr;
@@ -347,6 +366,34 @@ end
 assign dmem_req_ack = (dmem_req_ack_stall == 32'd0) ?  dmem_req_ack_rnd : dmem_req_ack_stall[0];
 
 //-------------------------------------------------------------------------------
+// Latched AHB address and write bit identify the data-phase transfer.
+assign write_fault_match = (dmem_ahb_addr & write_fault_mask) == (write_fault_addr & write_fault_mask);
+assign write_fault = (dmem_ahb_state == SCR1_AHB_STATE_DATA) && dmem_ahb_wr
+                  && write_fault_match && (write_fault_skip_q == 0) && (write_fault_left_q != 0);
+
+always_ff @(negedge rst_n, posedge clk) begin
+    if (~rst_n) begin
+        write_fault_left_q <= write_fault_count;
+        write_fault_skip_q <= write_fault_skip;
+        write_fault_wait_q <= 0;
+        write_fault_last_q <= 1'b0;
+    end else if (write_fault) begin
+        if (write_fault_wait_q < write_fault_delay) begin
+            write_fault_wait_q <= write_fault_wait_q + 1;
+        end else if (write_fault_last_q) begin
+            write_fault_left_q <= write_fault_left_q - 1;
+            write_fault_wait_q <= 0;
+            write_fault_last_q <= 1'b0;
+        end else if (dmem_req_ack) begin
+            write_fault_last_q <= 1'b1;
+        end
+    end else if (dmem_hready && (dmem_ahb_state == SCR1_AHB_STATE_DATA)
+                 && dmem_ahb_wr && write_fault_match && (write_fault_skip_q != 0)) begin
+        write_fault_skip_q <= write_fault_skip_q - 1;
+    end
+end
+
+//-------------------------------------------------------------------------------
 // Data memory AHB FSM
 //-------------------------------------------------------------------------------
 always_ff @(negedge rst_n, posedge clk) begin
@@ -370,7 +417,9 @@ always_ff @(negedge rst_n, posedge clk) begin
 //                end
             end
             SCR1_AHB_STATE_DATA : begin
-                if (dmem_req_ack) begin
+                if (dmem_hready && (dmem_hresp == SCR1_HRESP_ERROR)) begin
+                    dmem_ahb_state <= SCR1_AHB_STATE_IDLE;
+                end else if (dmem_hready) begin
                     case (dmem_htrans)
                         SCR1_HTRANS_IDLE : begin
                             dmem_ahb_state    <= SCR1_AHB_STATE_IDLE;
@@ -466,7 +515,7 @@ always_ff @(negedge rst_n, posedge clk) begin
 //                end
             end
             SCR1_AHB_STATE_DATA : begin
-                if (dmem_req_ack) begin
+                if (dmem_hready) begin
                     case (dmem_htrans)
                         SCR1_HTRANS_IDLE : begin
                             dmem_ahb_addr     <= 'x;
@@ -526,7 +575,13 @@ always_comb begin
             dmem_hready = 1'b1;
         end
         SCR1_AHB_STATE_DATA : begin
-            if (dmem_req_ack) begin
+            if (write_fault) begin
+                // AHB ERROR has a wait-state cycle and a terminal cycle.
+                if ((write_fault_wait_q == write_fault_delay) && (dmem_req_ack || write_fault_last_q)) begin
+                    dmem_hready = write_fault_last_q;
+                    dmem_hresp  = SCR1_HRESP_ERROR;
+                end
+            end else if (dmem_req_ack) begin
                 dmem_hready = 1'b1;
                 dmem_hresp  = SCR1_HRESP_OKAY;
                 if (~dmem_ahb_wr) begin
@@ -552,7 +607,8 @@ always @(negedge rst_n, posedge clk) begin
 `endif // SCR1_IPIC_EN
         if (test_file_init) $readmemh(test_file, memory);
     end else begin
-        if ((dmem_ahb_state == SCR1_AHB_STATE_DATA) & dmem_req_ack & dmem_ahb_wr) begin
+        if ((dmem_ahb_state == SCR1_AHB_STATE_DATA) && dmem_hready && dmem_ahb_wr
+            && (!write_fault || write_fault_partial)) begin
             case (dmem_ahb_addr)
                 // Printing character in the simulation console
                 SCR1_SIM_PRINT_ADDR : begin
@@ -576,9 +632,13 @@ always @(negedge rst_n, posedge clk) begin
                 // Regular write operation
                 default : begin
                     if(mirage_rangeen & dmem_ahb_addr>=mirage_adrlo & dmem_ahb_addr<mirage_adrhi)
-                        scr1_write_mem({dmem_ahb_addr[SCR1_AHB_WIDTH-1:2], 2'b00}, dmem_ahb_be, dmem_hwdata, 1'b1);
+                        scr1_write_mem({dmem_ahb_addr[SCR1_AHB_WIDTH-1:2], 2'b00},
+                                        write_fault ? (dmem_ahb_be & -dmem_ahb_be) : dmem_ahb_be,
+                                        dmem_hwdata, 1'b1);
                     else
-                        scr1_write_mem({dmem_ahb_addr[SCR1_AHB_WIDTH-1:2], 2'b00}, dmem_ahb_be, dmem_hwdata, 1'b0);
+                        scr1_write_mem({dmem_ahb_addr[SCR1_AHB_WIDTH-1:2], 2'b00},
+                                        write_fault ? (dmem_ahb_be & -dmem_ahb_be) : dmem_ahb_be,
+                                        dmem_hwdata, 1'b0);
                 end
             endcase
         end

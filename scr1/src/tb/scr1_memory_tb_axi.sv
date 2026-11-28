@@ -195,8 +195,21 @@ assign soft_irq = soft_irq_reg;
 
 int unsigned last_read_delay = 0;
 int unsigned write_resp_delay = 0;
+logic [W_ADR-1:0] write_fault_addr = 0;
+logic [W_ADR-1:0] write_fault_mask = '1;
+int unsigned write_fault_count = 0;
+int unsigned write_fault_skip = 0;
+bit write_fault_partial;
+
+logic [1:0] write_fault_type = 2'b10;
 
 initial begin
+    void'($value$plusargs("write_fault_addr=%h", write_fault_addr));
+    void'($value$plusargs("write_fault_mask=%h", write_fault_mask));
+    void'($value$plusargs("write_fault_count=%d", write_fault_count));
+    void'($value$plusargs("write_fault_skip=%d", write_fault_skip));
+    write_fault_partial = $test$plusargs("write_fault_partial");
+    void'($value$plusargs("write_fault_type=%d", write_fault_type));
     void'($value$plusargs("axi_last_read_delay=%d", last_read_delay));
     void'($value$plusargs("axi_write_resp_delay=%d", write_resp_delay));
 end
@@ -209,6 +222,19 @@ logic [2:0]       read_size_q;
 logic [7:0]       read_beats_left_q;
 int unsigned      last_read_wait_q;
 int unsigned      write_resp_wait_q;
+int unsigned      write_fault_left_q, write_fault_skip_q;
+logic             write_addr_pending_q;
+logic [W_ADR-1:0] write_addr;
+logic [2:0]       write_size;
+logic             write_fault_match, write_fault;
+
+assign awready[gi] = !write_addr_pending_q && !bvalid[gi] && (write_resp_wait_q == 0);
+assign wready[gi]  = (write_addr_pending_q || (awvalid[gi] && awready[gi]))
+                   && !bvalid[gi] && (write_resp_wait_q == 0);
+assign write_addr = write_addr_pending_q ? awaddr_hold[gi] : awaddr[gi];
+assign write_size = write_addr_pending_q ? awsize_hold[gi] : awsize[gi];
+assign write_fault_match = (write_addr & write_fault_mask) == (write_fault_addr & write_fault_mask);
+assign write_fault = write_fault_match && (write_fault_skip_q == 0) && (write_fault_left_q != 0);
 
 // One outstanding INCR burst per port. Preserve R until the handshake.
 assign arready[gi] = (last_read_wait_q == 0)
@@ -267,8 +293,9 @@ always @(posedge clk, negedge rst_n) begin
         write_resp_wait_q <= 0;
         bvalid[gi]      <= '0;
         bresp[gi]       <= 2'd3;
-        awready[gi]     <= 1'b1;
-        wready[gi]      <= 1'b1;
+        write_addr_pending_q <= 1'b0;
+        write_fault_left_q   <= write_fault_count;
+        write_fault_skip_q   <= write_fault_skip;
 
         soft_irq_reg    <= '0;
 `ifdef SCR1_IPIC_EN
@@ -280,14 +307,8 @@ always @(posedge clk, negedge rst_n) begin
         if (test_file_init) $readmemh(test_file, memory);
     end else begin
 
-        // Write data: response
-        if( bvalid[gi] & bready[gi] ) begin
-            bvalid[gi]  <= 1'b0;
-            awready[gi] <= 1'b1;
-            wready[gi]  <= 1'b1;
-        end else if( bvalid[gi] & !bready[gi] ) begin
-            awready[gi] <= 1'b0;
-            wready[gi]  <= 1'b0;
+        if (bvalid[gi] && bready[gi]) begin
+            bvalid[gi] <= 1'b0;
         end
 
         if (write_resp_wait_q != 0) begin
@@ -297,32 +318,33 @@ always @(posedge clk, negedge rst_n) begin
             end
         end
 
-        // Write data: get address
-        if( awvalid[gi] & awready[gi] & ~(bvalid[gi] & !bready[gi]) ) begin
+        if (awvalid[gi] && awready[gi]) begin
             bid[gi] <= awid[gi];
-            if( ~wvalid[gi] ) begin
-                awaddr_hold[gi] <= awaddr[gi];
-                awsize_hold[gi] <= awsize[gi];
-                awready[gi] <= 1'b0;
-            end
+            awaddr_hold[gi] <= awaddr[gi];
+            awsize_hold[gi] <= awsize[gi];
+            write_addr_pending_q <= 1'b1;
         end
 
-        // Write data: get data
-        if( wvalid[gi] & wready[gi] & wlast[gi] ) begin
-            bresp[gi] <= '0;
+        if (wvalid[gi] && wready[gi] && wlast[gi]) begin
+            write_addr_pending_q <= 1'b0;
+            bresp[gi] <= write_fault ? write_fault_type : 2'b00;
             if (write_resp_delay == 0) begin
                 bvalid[gi] <= 1'b1;
             end else begin
                 write_resp_wait_q <= write_resp_delay;
-                awready[gi]       <= 1'b0;
-                wready[gi]        <= 1'b0;
             end
 
-            mem_write( awready[gi] ? awaddr[gi] : awaddr_hold[gi],
-                       wdata[gi],
-                       wstrb[gi],
-                       2**(awready[gi] ? awsize[gi] : awsize_hold[gi]),
-                       W_DATA/8 );
+            if (write_fault_match && (write_fault_skip_q != 0)) begin
+                write_fault_skip_q <= write_fault_skip_q - 1;
+            end
+            if (write_fault) begin
+                write_fault_left_q <= write_fault_left_q - 1;
+            end
+            if (!write_fault || write_fault_partial) begin
+                mem_write(write_addr, wdata[gi],
+                          write_fault ? (wstrb[gi] & -wstrb[gi]) : wstrb[gi],
+                          2**write_size, W_DATA/8);
+            end
         end
     end
 end

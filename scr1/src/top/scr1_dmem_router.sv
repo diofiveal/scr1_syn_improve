@@ -59,7 +59,7 @@ module scr1_dmem_router
     input   logic [`SCR1_DMEM_DWIDTH-1:0]   port2_rdata,
     input   type_scr1_mem_resp_e            port2_resp,
 
-    // PORT3 - LATMON
+    // PORT3 interface
     input  logic                            port3_req_ack,
     output logic                            port3_req,
     output type_scr1_mem_cmd_e              port3_cmd,
@@ -104,7 +104,7 @@ always_comb begin
         port_sel    = SCR1_SEL_PORT1;
     end else if ((dmem_addr & SCR1_PORT2_ADDR_MASK) == SCR1_PORT2_ADDR_PATTERN) begin
         port_sel    = SCR1_SEL_PORT2;
-    end else if (dmem_addr & SCR1_PORT3_ADDR_MASK == SCR1_PORT3_ADDR_PATTERN) begin
+    end else if ((dmem_addr & SCR1_PORT3_ADDR_MASK) == SCR1_PORT3_ADDR_PATTERN) begin
         port_sel    = SCR1_SEL_PORT3;
     end
 end
