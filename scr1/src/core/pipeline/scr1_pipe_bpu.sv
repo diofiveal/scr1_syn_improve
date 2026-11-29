@@ -3,8 +3,7 @@
 /// @brief      Branch Prediction Unit (BPU)
 ///
 /// v19 (CoreMark optimization iteration):
-///   - RAS: 8 entries, count-based empty/full tracking (fixes wrap-around
-///     bug of v18 where ras_empty=(tos==0) broke after 4 pushes).
+///   - RAS: 8 entries, circular write pointer and independent occupancy count.
 ///   - BHT: 1024 entries x {valid, tag[1:0], ctr[1:0]}. Partial tag PC[13:12]
 ///     kills most aliasing; valid-bit scheme removes the 1024-entry reset
 ///     loop (lazy reset) -- smaller reset tree, better FPGA timing.
@@ -76,7 +75,7 @@ module scr1_pipe_bpu (
 localparam int unsigned BHT_ENTRIES   = 1024;
 localparam int unsigned BHT_IDX_WIDTH = $clog2(BHT_ENTRIES);    // 10: PC[11:2]
 
-// RAS: 8 entries with count-based occupancy (fixes v18 wrap bug)
+// RAS: 8 entries with count-based occupancy and a circular write pointer
 localparam int unsigned RAS_DEPTH      = 8;
 localparam int unsigned RAS_PTR_WIDTH  = $clog2(RAS_DEPTH);     // 3
 localparam int unsigned RAS_CNT_WIDTH  = RAS_PTR_WIDTH + 1;     // 4: 0..8
@@ -177,12 +176,14 @@ assign ch1_is_rvi_b     = ~ch1_is_rvc & (ch1_lo[6:0] == 7'h63);
 assign ch1_is_rvi_jal   = ~ch1_is_rvc & (ch1_lo[6:0] == 7'h6F);
 assign ch1_is_rvi_jalr  = ~ch1_is_rvc & (ch1_lo[6:0] == 7'h67);
 // rs1 is instruction[19:15], which is outside the 16-bit ch1_lo slice.
-assign ch1_is_rvi_ret   = ch1_is_rvi_jalr & (ch1_instr_i[19:15] == 5'd1) & (ch1_lo[11:7] == 5'd0);
+assign ch1_is_rvi_ret   = ch1_is_rvi_jalr & (ch1_lo[14:12] == 3'b000)
+                        & (ch1_instr_i[19:15] == 5'd1) & (ch1_lo[11:7] == 5'd0);
 assign ch1_is_rvc_branch= ch1_is_rvc & (ch1_lo[1:0] == 2'b01)
                         & ((ch1_lo[15:13] == 3'b110) | (ch1_lo[15:13] == 3'b111));
 assign ch1_is_rvc_jump  = ch1_is_rvc & ((ch1_lo[15:13] == 3'b101) | (ch1_lo[15:13] == 3'b001))
                           & (ch1_lo[1:0] == 2'b10);
-assign ch1_is_rvc_ret   = (ch1_lo[1:0] == 2'b10) & (ch1_lo[15:12] == 4'b1000) & (ch1_lo[11:7] == 5'd1);
+assign ch1_is_rvc_ret   = (ch1_lo[1:0] == 2'b10) & (ch1_lo[15:12] == 4'b1000)
+                        & (ch1_lo[11:7] == 5'd1) & (ch1_lo[6:2] == 5'd0);
 assign ch1_is_return    = ch1_is_rvi_ret | ch1_is_rvc_ret;
 
 // B-type immediate
@@ -244,10 +245,15 @@ assign ch1_target = ch1_pc_i + ch1_imm;
 // RAS peek
 logic [`SCR1_XLEN-1:0]              ras_top;
 logic [RAS_DEPTH-1:0][`SCR1_XLEN-1:0]   ras_stack;
-logic [RAS_CNT_WIDTH-1:0]               ras_cnt;
-logic                               ras_vld;
-assign ras_vld  = (ras_cnt != '0);
-assign ras_top  = ras_stack[ras_cnt[RAS_PTR_WIDTH-1:0] - 1'b1];
+logic [RAS_CNT_WIDTH-1:0]              ras_cnt;
+logic [RAS_PTR_WIDTH-1:0]              ras_wr_ptr;
+logic [RAS_PTR_WIDTH-1:0]              ras_top_idx;
+logic                                ras_vld;
+
+// RAS_DEPTH is a power of two. Pointer arithmetic wraps at its bit width.
+assign ras_vld     = (ras_cnt != '0);
+assign ras_top_idx = ras_wr_ptr - 1'b1;
+assign ras_top     = ras_stack[ras_top_idx];
 
 assign ch1_ras_taken = ch1_is_return & ras_vld;
 
@@ -276,7 +282,8 @@ logic                               ch2_ras_taken;
 assign ch2_lo            = ch2_instr_i[15:0];
 assign ch2_is_rvc_branch = (ch2_lo[1:0] == 2'b01) & ((ch2_lo[15:13] == 3'b110) | (ch2_lo[15:13] == 3'b111));
 assign ch2_is_rvc_jump   = (ch2_lo[1:0] == 2'b10) & ((ch2_lo[15:13] == 3'b101) | (ch2_lo[15:13] == 3'b001));
-assign ch2_is_rvc_ret    = (ch2_lo[1:0] == 2'b10) & (ch2_lo[15:12] == 4'b1000) & (ch2_lo[11:7] == 5'd1);
+assign ch2_is_rvc_ret    = (ch2_lo[1:0] == 2'b10) & (ch2_lo[15:12] == 4'b1000)
+                         & (ch2_lo[11:7] == 5'd1) & (ch2_lo[6:2] == 5'd0);
 assign ch2_is_return     = ch2_is_rvc_ret;
 
 logic [8:0]  ch2_imm_cb;
@@ -357,26 +364,26 @@ assign ftb_target_o = ftb_target[ftb_pred_idx];
 `endif // SCR1_BPU_FTB_EN
 
 //------------------------------------------------------------------------------
-// Return Address Stack (RAS): 8 entries, count-based occupancy
+// Return Address Stack (RAS): 8 entries, circular address stack
 //------------------------------------------------------------------------------
-// Push at commit (calls), pop at commit (returns), peek at prediction.
-// cnt-based occupancy is robust to depth wrapping (v18 bug fix: tos==0
-// was misread as "empty" after 4 pushes without pops).
-
+// Commit writes or pops an entry. A full push replaces the oldest entry.
 
 always_ff @(posedge clk, negedge rst_n) begin
     if (~rst_n) begin
-        ras_cnt   <= '0;
+        ras_cnt    <= '0;
+        ras_wr_ptr <= '0;
     end else if (bpu_flush_i) begin
-        ras_cnt   <= '0;
-    end else if (bpu_train_push_i & ~bpu_train_is_return_i) begin
-        // Push (single-issue commit: push+pop cannot collide)
-        ras_stack[ras_cnt[RAS_PTR_WIDTH-1:0]] <= bpu_train_push_addr_i;
-        if (ras_cnt != RAS_DEPTH[RAS_CNT_WIDTH-1:0])
+        ras_cnt    <= '0;
+        ras_wr_ptr <= '0;
+    end else if (bpu_train_push_i) begin
+        ras_stack[ras_wr_ptr] <= bpu_train_push_addr_i;
+        ras_wr_ptr            <= ras_wr_ptr + 1'b1;
+        if (ras_cnt != RAS_CNT_WIDTH'(RAS_DEPTH)) begin
             ras_cnt <= ras_cnt + 1'b1;
-        // full: top is overwritten in place, count stays at RAS_DEPTH
+        end
     end else if (bpu_train_is_return_i & ras_vld) begin
-        ras_cnt <= ras_cnt - 1'b1;
+        ras_wr_ptr <= ras_top_idx;
+        ras_cnt    <= ras_cnt - 1'b1;
     end
 end
 

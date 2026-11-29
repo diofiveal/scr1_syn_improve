@@ -305,6 +305,7 @@ logic                               exu_bpu_steer_bypass_ff;
 logic                               bpu_flush_skip;
 logic                               bpu_commit_pulse;
 logic                               bpu_ctrl_commit;
+logic                               ras_commit_valid;
 `ifndef SCR1_EARLY_BRANCH
 logic                               bpu_mispredict;
 logic                               bpu_pred_taken_eff;
@@ -1094,18 +1095,33 @@ assign exu2ifu_bpu_train_pc_o     = pc_curr_ff;
 assign exu2ifu_bpu_train_taken_o  = jb_taken;
 assign exu2ifu_bpu_train_target_o = jb_new_pc;
 
+// Train the RAS on EXU retirement, including returns that need no redirect.
+// With MEM-stage, older MEM/WB retirement does not commit the EXU instruction.
+assign ras_commit_valid =
+`ifdef SCR1_MEM_STAGE_EN
+       exu_local_retire
+`else
+       bpu_commit_pulse
+`endif // SCR1_MEM_STAGE_EN
+     & ~exu_exc_req
+     & ~init_pc
+`ifdef SCR1_DBG_EN
+     & ~hdu2exu_no_commit_i
+     & ~hdu2exu_dbg_halted_i
+     & ~hdu2exu_pc_advmt_dsbl_i
+`endif // SCR1_DBG_EN
+       ;
+
 assign exu2ifu_bpu_ras_push_o =
-       bpu_ctrl_commit
+       ras_commit_valid
      & exu_queue.jump_req
+     & (exu_queue.rd_wb_sel == SCR1_RD_WB_INC_PC)
      & (exu_queue.rd_addr == 5'd1);
 assign exu2ifu_bpu_ras_push_addr_o = inc_pc;
 
 assign exu2ifu_bpu_ras_is_return_o =
-       bpu_ctrl_commit
+       ras_commit_valid
      & exu_queue.jump_req
-`ifdef SCR1_BPU_EN
-                               & ~bpu_flush_skip
-`endif // SCR1_BPU_EN
      & (exu_queue.sum2_op == SCR1_SUM2_OP_REG_IMM)
      & (exu_queue.rs1_addr == 5'd1)
      & (exu_queue.rd_addr == 5'd0);

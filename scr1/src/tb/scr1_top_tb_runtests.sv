@@ -7,6 +7,8 @@
 // Run tests
 //-------------------------------------------------------------------------------
 
+`include "scr1_ras_monitor.svh"
+
 // For the directed fence test, observe the timer at its acceptance point.
 always @(posedge clk) begin
     if ($test$plusargs("fence_order") && rst_n && test_running

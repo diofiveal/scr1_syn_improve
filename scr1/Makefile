@@ -96,7 +96,7 @@ endif
 SIM_BUILD_OPTS ?=
 
 # Use this parameter to set the list of tests to run
-# TARGETS = <riscv_isa, riscv_compliance, riscv_arch, coremark, dhrystone21, hello, isr_sample, fence, write_error>
+# TARGETS = <riscv_isa, riscv_compliance, riscv_arch, coremark, dhrystone21, hello, isr_sample, fence, write_error, ras>
 export TARGETS :=
 
 
@@ -236,6 +236,14 @@ write_error: | $(bld_dir)
 WRITE_ERROR_OPTS ?= +write_fault_addr=8000 +write_fault_mask=fffeffef +write_fault_skip=1 +write_fault_count=3 +write_fault_delay=64 +axi_write_resp_delay=64
 ifneq ($(filter write_error,$(TARGETS)),)
 override VERILATOR_OPTS += $(WRITE_ERROR_OPTS)
+endif
+
+ras: | $(bld_dir)
+	$(MAKE) -C $(tst_dir)/ras ARCH=$(ARCH)
+
+RAS_OPTS ?= +ras_check
+ifneq ($(filter ras,$(TARGETS)),)
+override VERILATOR_OPTS += $(RAS_OPTS)
 endif
 
 clean_hex: | $(bld_dir)

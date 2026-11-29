@@ -1,0 +1,6 @@
+core/pipeline/scr1_pipe_bpu.sv
+core/pipeline/scr1_pipe_ialu.sv
+core/pipeline/scr1_pipe_lsu.sv
+core/pipeline/scr1_pipe_exu.sv
+tb/scr1_ras_tb.sv
+tb/scr1_ras_exu_tb.sv

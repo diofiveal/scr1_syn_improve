@@ -828,7 +828,12 @@ always_comb begin
                             end else begin
                                 if (~|instr[11:7])      rvc_illegal = 1'b1;
                                 // C.JR
+                                idu2exu_use_rs1_o         = 1'b1;
 `ifndef SCR1_NO_EXE_STAGE
+`ifdef SCR1_BPU_EN
+                                // Latch the implicit rd=x0 for RAS training.
+                                idu2exu_use_rd_o          = 1'b1;
+`endif // SCR1_BPU_EN
                                 idu2exu_use_imm_o         = 1'b1;
 `endif // SCR1_NO_EXE_STAGE
                                 idu2exu_cmd_o.sum2_op     = SCR1_SUM2_OP_REG_IMM;
